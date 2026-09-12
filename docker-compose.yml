@@ -21,7 +21,7 @@ services:
     build: ./pipeline
     environment:
       DATABASE_URL: postgresql://spotify:spotify@postgres:5432/spotify
-    command: ["python", "clean_and_export.py", "--csv", "/data/spotify-tracks.csv", "--out", "/server_data/features.json"]
+    command: ["python", "clean_and_export.py", "--csv", "/data/spotify-tracks.csv", "--out", "/server_data/features.json", "--clusters-out", "/server_data/clusters.json"]
     volumes:
       - ./data:/data
       - ./server/data:/server_data

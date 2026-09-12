@@ -20,10 +20,16 @@ performance numbers — not a wrapper around an LLM API.
  [pipeline/clean_and_export.py]  --SQL-->  Postgres (dedupe, filter)
         |
         v  (z-score normalize audio features)
- server/data/features.json  (track_id, name, artists, genre, vector[9])
+        |--> k-means (scikit-learn) over the normalized vectors
+        |         |
+        |         v
+        |    server/data/clusters.json  (15 cluster summaries)
+        v
+ server/data/features.json  (track_id, name, artists, genre, vector[9], cluster_id)
         |
         v
  [server/main.go]  --HTTP-->  GET /similar?track_id=X&k=10
+                    --HTTP-->  GET /genre-clusters[?track_id=X]
         |
         v  (fan out across goroutines, cosine similarity, merge top-k)
    JSON response + X-Search-Time-Ms header
@@ -81,6 +87,37 @@ custom warm/editorial theme (see `frontend/app/globals.css`) rather than
 the default look — no purple gradients, no Inter/Geist, no plain
 cards-on-white.
 
+## Genre clusters (unsupervised ML)
+
+Everything else in this project is hand-rolled math (z-score normalization,
+cosine similarity) — `GET /genre-clusters` is the one place a real ML
+library does the work: the pipeline runs scikit-learn's `KMeans` over the
+same normalized 9-dim vectors used for similarity search, grouping the
+whole catalog into 15 clusters with no genre labels involved. Each
+cluster's `dominant_genre` is computed *after* clustering, purely as a
+sanity check that the unsupervised grouping is musically coherent — it's
+not an input to the clustering itself.
+
+```bash
+curl http://localhost:8080/genre-clusters | jq '.clusters[0]'
+
+# which cluster does a specific track fall into?
+curl "http://localhost:8080/genre-clusters?track_id=<TRACK_ID>"
+```
+
+Real example from this run: "I'm Not In Love" (10cc, tagged genre
+`blues`) landed in a cluster whose other members are "Glimpse of Us",
+"drivers license", and "deja vu" — none of them blues, all of them
+melancholic pop ballads. That's the whole pitch of this project working
+as unsupervised evidence: **sonically similar, not genre-similar**.
+
+Silhouette score on this run: **0.158** (5,000-point sample) — real,
+messy, 81K-track audio data doesn't cluster as cleanly as a textbook
+example, and that's worth saying plainly rather than only reporting the
+flattering number. `/genre-clusters` returns `503` until the pipeline has
+been run with the current code (it needs `cluster_id` in `features.json`
+and a generated `clusters.json` — both are gitignored, generated files).
+
 ## Running without Docker (faster iteration)
 
 ```bash
@@ -92,7 +129,7 @@ docker run -d --name pg -e POSTGRES_USER=spotify -e POSTGRES_PASSWORD=spotify \
 cd pipeline
 pip install -r requirements.txt
 export DATABASE_URL=postgresql://spotify:spotify@localhost:5432/spotify
-python clean_and_export.py --csv ../data/spotify-tracks.csv --out ../server/data/features.json
+python clean_and_export.py --csv ../data/spotify-tracks.csv --out ../server/data/features.json --clusters-out ../server/data/clusters.json
 
 # 3. Server
 cd ../server
@@ -139,7 +176,7 @@ elsewhere.)
 - [x] Run the load test, capture req/sec + p99 numbers into this README
 - [x] Basic tests: `cosineSimilarity`/`nearestNeighbors` unit tests, pytest
       coverage for the SQL cleaning/normalization logic (real Postgres in CI)
-- [ ] Optional: add a `/genre-clusters` endpoint (k-means over the same
+- [x] Optional: add a `/genre-clusters` endpoint (k-means over the same
       vectors) for an extra "unsupervised ML" talking point
 - [ ] Optional: swap the flat-file catalog for pgvector if you want a
       "vector database" line on the resume instead of hand-rolled search
