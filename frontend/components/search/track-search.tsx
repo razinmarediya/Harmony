@@ -63,6 +63,11 @@ export function TrackSearch({ onSelect, disabled }: TrackSearchProps) {
         disabled={disabled}
         placeholder="Search for a song you like..."
         className="font-display h-auto w-full border-0 border-b-2 border-border bg-transparent px-0 py-4 text-4xl leading-tight text-foreground placeholder:text-muted-foreground/50 outline-none focus:border-primary md:text-6xl"
+        // cmdk sets an inline caret-color style on the client once it
+        // attaches its internal selection logic, which the server render
+        // can't know about -- a real but harmless hydration mismatch on
+        // this one style property, not a content bug.
+        suppressHydrationWarning
       />
 
       {showDropdown && (
