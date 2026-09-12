@@ -32,6 +32,7 @@ type Track struct {
 	Energy       int       `json:"energy"`
 	Danceability int       `json:"danceability"`
 	Valence      int       `json:"valence"`
+	ClusterID    int       `json:"cluster_id"`
 }
 
 // Match is a scored search result returned to the client. It carries the
@@ -59,11 +60,40 @@ type SearchResult struct {
 	Genre     string `json:"genre"`
 }
 
+// ClusterSampleTrack is one representative track shown for a cluster.
+type ClusterSampleTrack struct {
+	TrackID   string `json:"track_id"`
+	TrackName string `json:"track_name"`
+	Artists   string `json:"artists"`
+}
+
+// ClusterSummary describes one k-means cluster over the normalized
+// audio-feature vectors: its size, its most common real genre (a
+// sanity check that the unsupervised grouping is musically meaningful),
+// and average raw audio features in the same units as Match.
+type ClusterSummary struct {
+	ClusterID       int                  `json:"cluster_id"`
+	Size            int                  `json:"size"`
+	DominantGenre   string               `json:"dominant_genre"`
+	AvgTempoBPM     float64              `json:"avg_tempo_bpm"`
+	AvgEnergy       int                  `json:"avg_energy"`
+	AvgDanceability int                  `json:"avg_danceability"`
+	AvgValence      int                  `json:"avg_valence"`
+	SampleTracks    []ClusterSampleTrack `json:"sample_tracks"`
+}
+
+// ClustersFile is the top-level shape of clusters.json.
+type ClustersFile struct {
+	K        int              `json:"k"`
+	Clusters []ClusterSummary `json:"clusters"`
+}
+
 // Catalog holds the full track list plus an id -> index lookup, built once
 // at startup and read-only afterward (safe to share across goroutines).
 type Catalog struct {
-	tracks  []Track
-	idIndex map[string]int
+	tracks   []Track
+	idIndex  map[string]int
+	clusters *ClustersFile // nil until loaded; /genre-clusters degrades to 503 if absent
 }
 
 func loadCatalog(path string) (*Catalog, error) {
@@ -83,6 +113,20 @@ func loadCatalog(path string) (*Catalog, error) {
 		idIndex[t.TrackID] = i
 	}
 	return &Catalog{tracks: tracks, idIndex: idIndex}, nil
+}
+
+func loadClusters(path string) (*ClustersFile, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("opening clusters file: %w", err)
+	}
+	defer f.Close()
+
+	var clusters ClustersFile
+	if err := json.NewDecoder(f).Decode(&clusters); err != nil {
+		return nil, fmt.Errorf("decoding clusters file: %w", err)
+	}
+	return &clusters, nil
 }
 
 func cosineSimilarity(a, b []float64) float64 {
@@ -260,6 +304,36 @@ func (c *Catalog) searchHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (c *Catalog) genreClustersHandler(w http.ResponseWriter, r *http.Request) {
+	if c.clusters == nil {
+		http.Error(w, "genre clusters not available -- run the pipeline to generate clusters.json", http.StatusServiceUnavailable)
+		return
+	}
+
+	trackID := r.URL.Query().Get("track_id")
+	if trackID == "" {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(c.clusters)
+		return
+	}
+
+	idx, ok := c.idIndex[trackID]
+	if !ok {
+		http.Error(w, "track_id not found", http.StatusNotFound)
+		return
+	}
+
+	clusterID := c.tracks[idx].ClusterID
+	for _, cl := range c.clusters.Clusters {
+		if cl.ClusterID == clusterID {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(cl)
+			return
+		}
+	}
+	http.Error(w, "cluster not found for track", http.StatusInternalServerError)
+}
+
 // withCORS allows the Next.js frontend (a different origin in dev and
 // prod) to call this API directly. GET-only, no credentials, so a
 // wildcard origin is safe here.
@@ -298,8 +372,20 @@ func main() {
 	}
 	log.Printf("loaded %d tracks, %d CPU workers available", len(catalog.tracks), runtime.NumCPU())
 
+	clustersPath := os.Getenv("CLUSTERS_PATH")
+	if clustersPath == "" {
+		clustersPath = "data/clusters.json"
+	}
+	if clusters, err := loadClusters(clustersPath); err != nil {
+		log.Printf("warning: genre clusters unavailable (%v) -- /genre-clusters will return 503 until you regenerate %s", err, clustersPath)
+	} else {
+		catalog.clusters = clusters
+		log.Printf("loaded %d genre clusters", len(clusters.Clusters))
+	}
+
 	http.HandleFunc("/similar", withCORS(catalog.similarHandler))
 	http.HandleFunc("/search", withCORS(catalog.searchHandler))
+	http.HandleFunc("/genre-clusters", withCORS(catalog.genreClustersHandler))
 	http.HandleFunc("/health", withCORS(healthHandler))
 
 	log.Printf("listening on :%s", port)

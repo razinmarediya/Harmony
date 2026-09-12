@@ -10,10 +10,10 @@ import (
 
 func fixtureCatalog() *Catalog {
 	tracks := []Track{
-		{TrackID: "1", TrackName: "Bohemian Rhapsody", Artists: "Queen", Genre: "rock", TempoBPM: 144.0, Energy: 55, Danceability: 40, Valence: 30, Vector: []float64{1, 0}},
-		{TrackID: "2", TrackName: "Yesterday", Artists: "The Beatles", Genre: "pop", TempoBPM: 96.5, Energy: 20, Danceability: 45, Valence: 25, Vector: []float64{1, 0}},
-		{TrackID: "3", TrackName: "Radio Ga Ga", Artists: "Queen", Genre: "rock", TempoBPM: 138.0, Energy: 60, Danceability: 50, Valence: 45, Vector: []float64{0, 1}},
-		{TrackID: "4", TrackName: "Someone Like You", Artists: "Adele", Genre: "pop", TempoBPM: 67.0, Energy: 15, Danceability: 30, Valence: 10, Vector: []float64{-1, 0}},
+		{TrackID: "1", TrackName: "Bohemian Rhapsody", Artists: "Queen", Genre: "rock", TempoBPM: 144.0, Energy: 55, Danceability: 40, Valence: 30, Vector: []float64{1, 0}, ClusterID: 0},
+		{TrackID: "2", TrackName: "Yesterday", Artists: "The Beatles", Genre: "pop", TempoBPM: 96.5, Energy: 20, Danceability: 45, Valence: 25, Vector: []float64{1, 0}, ClusterID: 0},
+		{TrackID: "3", TrackName: "Radio Ga Ga", Artists: "Queen", Genre: "rock", TempoBPM: 138.0, Energy: 60, Danceability: 50, Valence: 45, Vector: []float64{0, 1}, ClusterID: 1},
+		{TrackID: "4", TrackName: "Someone Like You", Artists: "Adele", Genre: "pop", TempoBPM: 67.0, Energy: 15, Danceability: 30, Valence: 10, Vector: []float64{-1, 0}, ClusterID: 1},
 	}
 	idIndex := make(map[string]int, len(tracks))
 	for i, t := range tracks {
@@ -207,5 +207,83 @@ func TestNearestNeighbors_RespectsK(t *testing.T) {
 	}
 	if matches[0].TrackID != "2" {
 		t.Fatalf("expected the single most similar track (2), got %q", matches[0].TrackID)
+	}
+}
+
+func fixtureClusters() *ClustersFile {
+	return &ClustersFile{
+		K: 2,
+		Clusters: []ClusterSummary{
+			{ClusterID: 0, Size: 2, DominantGenre: "rock", AvgTempoBPM: 141.0, AvgEnergy: 57, AvgDanceability: 42, AvgValence: 37,
+				SampleTracks: []ClusterSampleTrack{{TrackID: "1", TrackName: "Bohemian Rhapsody", Artists: "Queen"}}},
+			{ClusterID: 1, Size: 2, DominantGenre: "pop", AvgTempoBPM: 81.7, AvgEnergy: 17, AvgDanceability: 37, AvgValence: 17,
+				SampleTracks: []ClusterSampleTrack{{TrackID: "2", TrackName: "Yesterday", Artists: "The Beatles"}}},
+		},
+	}
+}
+
+func TestGenreClustersHandler_ReturnsAllClustersWithNoTrackID(t *testing.T) {
+	c := fixtureCatalog()
+	c.clusters = fixtureClusters()
+	req := httptest.NewRequest(http.MethodGet, "/genre-clusters", nil)
+	rec := httptest.NewRecorder()
+
+	c.genreClustersHandler(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	var body ClustersFile
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatalf("decoding response: %v", err)
+	}
+	if len(body.Clusters) != 2 {
+		t.Fatalf("expected 2 clusters, got %d", len(body.Clusters))
+	}
+}
+
+func TestGenreClustersHandler_ReturnsSingleClusterForTrackID(t *testing.T) {
+	c := fixtureCatalog()
+	c.clusters = fixtureClusters()
+	req := httptest.NewRequest(http.MethodGet, "/genre-clusters?track_id=1", nil)
+	rec := httptest.NewRecorder()
+
+	c.genreClustersHandler(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	var body ClusterSummary
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatalf("decoding response: %v", err)
+	}
+	if body.ClusterID != 0 || body.DominantGenre != "rock" {
+		t.Fatalf("expected cluster 0 (rock), got %+v", body)
+	}
+}
+
+func TestGenreClustersHandler_404ForUnknownTrackID(t *testing.T) {
+	c := fixtureCatalog()
+	c.clusters = fixtureClusters()
+	req := httptest.NewRequest(http.MethodGet, "/genre-clusters?track_id=nonexistent", nil)
+	rec := httptest.NewRecorder()
+
+	c.genreClustersHandler(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rec.Code)
+	}
+}
+
+func TestGenreClustersHandler_503WhenClustersUnavailable(t *testing.T) {
+	c := fixtureCatalog()
+	c.clusters = nil
+	req := httptest.NewRequest(http.MethodGet, "/genre-clusters", nil)
+	rec := httptest.NewRecorder()
+
+	c.genreClustersHandler(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", rec.Code)
 	}
 }
