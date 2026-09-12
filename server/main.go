@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -36,6 +37,16 @@ type Match struct {
 	Artists   string  `json:"artists"`
 	Genre     string  `json:"genre"`
 	Score     float64 `json:"score"`
+}
+
+// SearchResult is a lightweight match returned by text search -- no
+// Vector field, since search results are for picking a track_id, not
+// for similarity scoring.
+type SearchResult struct {
+	TrackID   string `json:"track_id"`
+	TrackName string `json:"track_name"`
+	Artists   string `json:"artists"`
+	Genre     string `json:"genre"`
 }
 
 // Catalog holds the full track list plus an id -> index lookup, built once
@@ -151,6 +162,27 @@ func (c *Catalog) nearestNeighbors(targetIdx, k int) []Match {
 	return out
 }
 
+// search does a case-insensitive substring match against track name and
+// artists, returning up to limit results in catalog order.
+func (c *Catalog) search(query string, limit int) []SearchResult {
+	q := strings.ToLower(query)
+	results := make([]SearchResult, 0, limit)
+	for _, t := range c.tracks {
+		if strings.Contains(strings.ToLower(t.TrackName), q) || strings.Contains(strings.ToLower(t.Artists), q) {
+			results = append(results, SearchResult{
+				TrackID:   t.TrackID,
+				TrackName: t.TrackName,
+				Artists:   t.Artists,
+				Genre:     t.Genre,
+			})
+			if len(results) >= limit {
+				break
+			}
+		}
+	}
+	return results
+}
+
 func (c *Catalog) similarHandler(w http.ResponseWriter, r *http.Request) {
 	trackID := r.URL.Query().Get("track_id")
 	if trackID == "" {
@@ -185,6 +217,35 @@ func (c *Catalog) similarHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const maxSearchLimit = 100
+
+func (c *Catalog) searchHandler(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		http.Error(w, "missing q query param", http.StatusBadRequest)
+		return
+	}
+
+	limit := 20
+	if lStr := r.URL.Query().Get("limit"); lStr != "" {
+		if parsed, err := strconv.Atoi(lStr); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	if limit > maxSearchLimit {
+		limit = maxSearchLimit
+	}
+
+	results := c.search(q, limit)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"query":   q,
+		"results": results,
+		"count":   len(results),
+	})
+}
+
 func healthHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("ok"))
@@ -208,6 +269,7 @@ func main() {
 	log.Printf("loaded %d tracks, %d CPU workers available", len(catalog.tracks), runtime.NumCPU())
 
 	http.HandleFunc("/similar", catalog.similarHandler)
+	http.HandleFunc("/search", catalog.searchHandler)
 	http.HandleFunc("/health", healthHandler)
 
 	log.Printf("listening on :%s", port)
