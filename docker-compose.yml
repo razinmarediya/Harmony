@@ -1,0 +1,43 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: spotify
+      POSTGRES_PASSWORD: spotify
+      POSTGRES_DB: spotify
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spotify"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # One-shot job: loads the CSV, cleans it with SQL, exports features.json
+  # for the server. Run with: docker compose run --rm pipeline
+  pipeline:
+    build: ./pipeline
+    environment:
+      DATABASE_URL: postgresql://spotify:spotify@postgres:5432/spotify
+    command: ["python", "clean_and_export.py", "--csv", "/data/spotify-tracks.csv", "--out", "/server_data/features.json"]
+    volumes:
+      - ./data:/data
+      - ./server/data:/server_data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  server:
+    build: ./server
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./server/data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:

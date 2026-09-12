@@ -1,0 +1,19 @@
+# Data files (raw input + pipeline-generated output; regenerate via the pipeline)
+/data/spotify-tracks.csv
+/server/data/features.json
+
+# Compiled binaries
+/server/recommender
+/server/recommender.exe
+*.exe
+*.test
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
