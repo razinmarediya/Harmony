@@ -54,8 +54,8 @@ docker compose run --rm pipeline      # loads CSV -> Postgres -> features.json
 docker compose up -d server
 curl http://localhost:8080/health
 
-# Grab a real track_id from the CSV to test with:
-head -2 data/spotify-tracks.csv | tail -1 | cut -d',' -f1
+# Find a track_id by name/artist instead of digging through the CSV:
+curl "http://localhost:8080/search?q=bohemian" | jq '.results[0].track_id'
 
 curl "http://localhost:8080/similar?track_id=<TRACK_ID>&k=5"
 ```
