@@ -1,8 +1,11 @@
-# Spotify Track Similarity Engine
+# Harmony
 
-A recommendation engine over 114K Spotify tracks: a Python/SQL data pipeline
-cleans and normalizes audio-feature vectors, and a concurrent Go service
-serves k-nearest-neighbor similarity search over the full catalog.
+A music discovery web app that recommends songs by audio similarity —
+tempo, energy, danceability, mood — instead of listening history or
+popularity. A Python/SQL data pipeline cleans and normalizes 81K+ tracks'
+audio features, a concurrent Go service serves k-nearest-neighbor
+similarity search over the full catalog, and a Next.js frontend puts a
+search box in front of it.
 
 Built to demonstrate: SQL-based data cleaning, feature engineering,
 concurrent systems programming (Go), containerization, CI, and load-tested
@@ -60,6 +63,24 @@ curl "http://localhost:8080/search?q=bohemian" | jq '.results[0].track_id'
 curl "http://localhost:8080/similar?track_id=<TRACK_ID>&k=5"
 ```
 
+## Frontend
+
+A Next.js (App Router) app at `frontend/` provides the actual search
+experience: type a song title/artist, pick a match, see a ranked tracklist
+with the real tempo/energy/mood numbers driving each result.
+
+```bash
+cd frontend
+npm install
+cp .env.example .env.local   # NEXT_PUBLIC_API_BASE_URL, defaults to localhost:8080
+npm run dev                  # http://localhost:3000 -- requires the Go server running (above)
+```
+
+Built with shadcn/ui as the component/accessibility layer, restyled with a
+custom warm/editorial theme (see `frontend/app/globals.css`) rather than
+the default look — no purple gradients, no Inter/Geist, no plain
+cards-on-white.
+
 ## Running without Docker (faster iteration)
 
 ```bash
@@ -99,6 +120,8 @@ number alone.
 - [x] Go server: catalog load + concurrent k-NN `/similar` endpoint
 - [x] Docker Compose: Postgres + pipeline + server
 - [x] CI: GitHub Actions (Go build/vet, Python compile check)
+- [x] `GET /search` endpoint for track lookup by name/artist
+- [x] Next.js frontend: search -> pick a track -> ranked similarity results
 - [ ] Run the load test, capture req/sec + p99 numbers into this README
 - [ ] Optional: add a `/genre-clusters` endpoint (k-means over the same
       vectors) for an extra "unsupervised ML" talking point

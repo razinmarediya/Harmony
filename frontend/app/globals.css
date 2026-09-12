@@ -1,0 +1,93 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  /* "Record store at dusk" -- warm ink/cream palette, deliberately not
+     zinc/neutral/purple. Dark-only theme: no light-mode variant. */
+  --background: oklch(0.16 0.014 40);
+  --foreground: oklch(0.94 0.02 80);
+
+  --card: oklch(0.2 0.016 40);
+  --card-foreground: oklch(0.94 0.02 80);
+  --popover: oklch(0.2 0.016 40);
+  --popover-foreground: oklch(0.94 0.02 80);
+
+  /* rust/amber -- the one loud accent, used sparingly (rank-1 highlight,
+     the search underline focus state, primary actions). */
+  --primary: oklch(0.68 0.16 45);
+  --primary-foreground: oklch(0.16 0.014 40);
+
+  --secondary: oklch(0.26 0.018 40);
+  --secondary-foreground: oklch(0.94 0.02 80);
+
+  --muted: oklch(0.24 0.016 40);
+  --muted-foreground: oklch(0.65 0.02 60);
+  --accent: oklch(0.24 0.016 40);
+  --accent-foreground: oklch(0.94 0.02 80);
+
+  --destructive: oklch(0.58 0.19 25);
+  --destructive-foreground: oklch(0.96 0.01 80);
+
+  --border: oklch(0.3 0.02 40);
+  --input: oklch(0.3 0.02 40);
+  --ring: oklch(0.68 0.16 45);
+
+  /* Data-viz-only token: mood/valence readouts. Never a UI action color. */
+  --mood: oklch(0.62 0.08 165);
+
+  --radius: 0.5rem;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-mood: var(--mood);
+
+  --radius-sm: calc(var(--radius) * 0.75);
+  --radius-md: calc(var(--radius) * 0.875);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.5);
+}
+
+/* Fonts deliberately live OUTSIDE @theme inline. Tailwind v4 resolves
+   @theme inline values at parse time, but the --font-* variables below
+   are only injected into the DOM at runtime (via next/font's className
+   on <html>) -- referencing them inside @theme inline resolves to
+   nothing. Ordinary CSS custom-property lookups outside @theme inline
+   happen at browser runtime instead, so they see the real value. */
+.font-display {
+  font-family: var(--font-fraunces), ui-serif, Georgia, serif;
+}
+.font-data {
+  font-family: var(--font-ibm-plex-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-family: var(--font-instrument-sans), ui-sans-serif, system-ui, sans-serif;
+  }
+}
