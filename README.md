@@ -114,6 +114,20 @@ default to get a *before/after* number showing the concurrency actually
 matters — that comparison is worth more in an interview than the raw
 number alone.
 
+**Real numbers from this machine** (5,000 requests, 50 concurrent, full
+81,343-track catalog, 12 logical CPUs):
+
+| Concurrency | Requests/sec | p95 | p99 |
+|---|---|---|---|
+| Default (`GOMAXPROCS=12`) | 293.68 | 0.76s | 1.30s |
+| `GOMAXPROCS=1` | 61.82 | 2.16s | 2.70s |
+
+**~4.75x more throughput** from parallelizing the k-NN scan across cores
+instead of scanning single-threaded — the concurrency isn't cosmetic, it's
+the whole reason this holds up under load. (Numbers are machine-specific;
+re-run the commands above on your own hardware before quoting them
+elsewhere.)
+
 ## Weekend build order
 
 - [x] Data pipeline: CSV -> Postgres -> SQL cleaning -> normalized export
@@ -122,18 +136,21 @@ number alone.
 - [x] CI: GitHub Actions (Go build/vet, Python compile check)
 - [x] `GET /search` endpoint for track lookup by name/artist
 - [x] Next.js frontend: search -> pick a track -> ranked similarity results
-- [ ] Run the load test, capture req/sec + p99 numbers into this README
+- [x] Run the load test, capture req/sec + p99 numbers into this README
+- [x] Basic tests: `cosineSimilarity`/`nearestNeighbors` unit tests, pytest
+      coverage for the SQL cleaning/normalization logic (real Postgres in CI)
 - [ ] Optional: add a `/genre-clusters` endpoint (k-means over the same
       vectors) for an extra "unsupervised ML" talking point
 - [ ] Optional: swap the flat-file catalog for pgvector if you want a
       "vector database" line on the resume instead of hand-rolled search
-- [ ] Push to GitHub, write the final numbers into the resume bullet below
+- [x] Push to GitHub, write the final numbers into the resume bullet below
 
-## Resume bullet (fill in the benchmark numbers)
+## Resume bullet
 
 > Built a music similarity engine (Python, SQL, Go) processing 114K
 > Spotify tracks: engineered and normalized 9-dimensional audio-feature
 > vectors via a Postgres/SQL cleaning pipeline, then implemented a
-> concurrent k-NN similarity search in Go handling **_X_ req/sec at
-> _Y_ ms p99**, containerized with Docker and validated via GitHub
-> Actions CI.
+> concurrent k-NN similarity search in Go handling **293.68 req/sec at
+> 1,304ms p99** (4.75x the single-core throughput), containerized with
+> Docker and validated via GitHub Actions CI against a real Postgres
+> service.
