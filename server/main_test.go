@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -9,10 +10,10 @@ import (
 
 func fixtureCatalog() *Catalog {
 	tracks := []Track{
-		{TrackID: "1", TrackName: "Bohemian Rhapsody", Artists: "Queen", Genre: "rock", TempoBPM: 144.0, Energy: 55, Danceability: 40, Valence: 30},
-		{TrackID: "2", TrackName: "Yesterday", Artists: "The Beatles", Genre: "pop", TempoBPM: 96.5, Energy: 20, Danceability: 45, Valence: 25},
-		{TrackID: "3", TrackName: "Radio Ga Ga", Artists: "Queen", Genre: "rock", TempoBPM: 138.0, Energy: 60, Danceability: 50, Valence: 45},
-		{TrackID: "4", TrackName: "Someone Like You", Artists: "Adele", Genre: "pop", TempoBPM: 67.0, Energy: 15, Danceability: 30, Valence: 10},
+		{TrackID: "1", TrackName: "Bohemian Rhapsody", Artists: "Queen", Genre: "rock", TempoBPM: 144.0, Energy: 55, Danceability: 40, Valence: 30, Vector: []float64{1, 0}},
+		{TrackID: "2", TrackName: "Yesterday", Artists: "The Beatles", Genre: "pop", TempoBPM: 96.5, Energy: 20, Danceability: 45, Valence: 25, Vector: []float64{1, 0}},
+		{TrackID: "3", TrackName: "Radio Ga Ga", Artists: "Queen", Genre: "rock", TempoBPM: 138.0, Energy: 60, Danceability: 50, Valence: 45, Vector: []float64{0, 1}},
+		{TrackID: "4", TrackName: "Someone Like You", Artists: "Adele", Genre: "pop", TempoBPM: 67.0, Energy: 15, Danceability: 30, Valence: 10, Vector: []float64{-1, 0}},
 	}
 	idIndex := make(map[string]int, len(tracks))
 	for i, t := range tracks {
@@ -136,5 +137,75 @@ func TestSearchHandler_LimitCappedAt100(t *testing.T) {
 	json.NewDecoder(rec.Body).Decode(&body)
 	if len(body.Results) > 100 {
 		t.Fatalf("expected at most 100 results, got %d", len(body.Results))
+	}
+}
+
+func TestCosineSimilarity_IdenticalVectorsScoreOne(t *testing.T) {
+	got := cosineSimilarity([]float64{1, 0}, []float64{1, 0})
+	if math.Abs(got-1.0) > 1e-9 {
+		t.Fatalf("expected 1.0, got %v", got)
+	}
+}
+
+func TestCosineSimilarity_OrthogonalVectorsScoreZero(t *testing.T) {
+	got := cosineSimilarity([]float64{1, 0}, []float64{0, 1})
+	if math.Abs(got) > 1e-9 {
+		t.Fatalf("expected 0.0, got %v", got)
+	}
+}
+
+func TestCosineSimilarity_OppositeVectorsScoreNegativeOne(t *testing.T) {
+	got := cosineSimilarity([]float64{1, 0}, []float64{-1, 0})
+	if math.Abs(got-(-1.0)) > 1e-9 {
+		t.Fatalf("expected -1.0, got %v", got)
+	}
+}
+
+func TestCosineSimilarity_ZeroVectorScoresZero(t *testing.T) {
+	got := cosineSimilarity([]float64{0, 0}, []float64{1, 0})
+	if got != 0 {
+		t.Fatalf("expected 0.0, got %v", got)
+	}
+}
+
+func TestNearestNeighbors_RanksByDescendingSimilarity(t *testing.T) {
+	c := fixtureCatalog()
+	matches := c.nearestNeighbors(0, 3) // idx 0 = track "1"
+
+	if len(matches) != 3 {
+		t.Fatalf("expected 3 matches, got %d", len(matches))
+	}
+	wantOrder := []string{"2", "3", "4"}
+	for i, want := range wantOrder {
+		if matches[i].TrackID != want {
+			t.Fatalf("position %d: expected track %q, got %q (full: %+v)", i, want, matches[i].TrackID, matches)
+		}
+	}
+	if math.Abs(matches[0].Score-1.0) > 1e-9 {
+		t.Fatalf("expected top match score 1.0, got %v", matches[0].Score)
+	}
+	if math.Abs(matches[2].Score-(-1.0)) > 1e-9 {
+		t.Fatalf("expected bottom match score -1.0, got %v", matches[2].Score)
+	}
+}
+
+func TestNearestNeighbors_ExcludesSelf(t *testing.T) {
+	c := fixtureCatalog()
+	matches := c.nearestNeighbors(0, 10) // ask for more than exist
+	for _, m := range matches {
+		if m.TrackID == "1" {
+			t.Fatalf("expected seed track to be excluded from its own results, got %+v", matches)
+		}
+	}
+}
+
+func TestNearestNeighbors_RespectsK(t *testing.T) {
+	c := fixtureCatalog()
+	matches := c.nearestNeighbors(0, 1)
+	if len(matches) != 1 {
+		t.Fatalf("expected exactly 1 match, got %d", len(matches))
+	}
+	if matches[0].TrackID != "2" {
+		t.Fatalf("expected the single most similar track (2), got %q", matches[0].TrackID)
 	}
 }
