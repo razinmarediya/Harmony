@@ -23,20 +23,30 @@ import (
 
 // Track is one row of the exported feature file.
 type Track struct {
-	TrackID   string    `json:"track_id"`
-	TrackName string    `json:"track_name"`
-	Artists   string    `json:"artists"`
-	Genre     string    `json:"genre"`
-	Vector    []float64 `json:"vector"`
+	TrackID      string    `json:"track_id"`
+	TrackName    string    `json:"track_name"`
+	Artists      string    `json:"artists"`
+	Genre        string    `json:"genre"`
+	Vector       []float64 `json:"vector"`
+	TempoBPM     float64   `json:"tempo_bpm"`
+	Energy       int       `json:"energy"`
+	Danceability int       `json:"danceability"`
+	Valence      int       `json:"valence"`
 }
 
-// Match is a scored search result returned to the client.
+// Match is a scored search result returned to the client. It carries the
+// raw (non-normalized) audio features alongside the score so the frontend
+// can show what actually drove the match, not just a bare number.
 type Match struct {
-	TrackID   string  `json:"track_id"`
-	TrackName string  `json:"track_name"`
-	Artists   string  `json:"artists"`
-	Genre     string  `json:"genre"`
-	Score     float64 `json:"score"`
+	TrackID      string  `json:"track_id"`
+	TrackName    string  `json:"track_name"`
+	Artists      string  `json:"artists"`
+	Genre        string  `json:"genre"`
+	Score        float64 `json:"score"`
+	TempoBPM     float64 `json:"tempo_bpm"`
+	Energy       int     `json:"energy"`
+	Danceability int     `json:"danceability"`
+	Valence      int     `json:"valence"`
 }
 
 // SearchResult is a lightweight match returned by text search -- no
@@ -152,11 +162,15 @@ func (c *Catalog) nearestNeighbors(targetIdx, k int) []Match {
 	for i, s := range merged {
 		t := c.tracks[s.idx]
 		out[i] = Match{
-			TrackID:   t.TrackID,
-			TrackName: t.TrackName,
-			Artists:   t.Artists,
-			Genre:     t.Genre,
-			Score:     s.score,
+			TrackID:      t.TrackID,
+			TrackName:    t.TrackName,
+			Artists:      t.Artists,
+			Genre:        t.Genre,
+			Score:        s.score,
+			TempoBPM:     t.TempoBPM,
+			Energy:       t.Energy,
+			Danceability: t.Danceability,
+			Valence:      t.Valence,
 		}
 	}
 	return out
@@ -246,6 +260,22 @@ func (c *Catalog) searchHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// withCORS allows the Next.js frontend (a different origin in dev and
+// prod) to call this API directly. GET-only, no credentials, so a
+// wildcard origin is safe here.
+func withCORS(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next(w, r)
+	}
+}
+
 func healthHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("ok"))
@@ -268,9 +298,9 @@ func main() {
 	}
 	log.Printf("loaded %d tracks, %d CPU workers available", len(catalog.tracks), runtime.NumCPU())
 
-	http.HandleFunc("/similar", catalog.similarHandler)
-	http.HandleFunc("/search", catalog.searchHandler)
-	http.HandleFunc("/health", healthHandler)
+	http.HandleFunc("/similar", withCORS(catalog.similarHandler))
+	http.HandleFunc("/search", withCORS(catalog.searchHandler))
+	http.HandleFunc("/health", withCORS(healthHandler))
 
 	log.Printf("listening on :%s", port)
 	log.Fatal(http.ListenAndServe(":"+port, nil))

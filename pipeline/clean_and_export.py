@@ -95,6 +95,10 @@ def export_for_go(df: pd.DataFrame, out_path: str) -> None:
             "artists": row.artists,
             "genre": row.track_genre,
             "vector": row.vector,
+            "tempo_bpm": round(row.tempo, 1),
+            "energy": round(row.energy * 100),
+            "danceability": round(row.danceability * 100),
+            "valence": round(row.valence * 100),
         }
         for row in df.itertuples(index=False)
     ]
