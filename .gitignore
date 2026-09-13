@@ -1,6 +1,11 @@
-# Data files (raw input + pipeline-generated output; regenerate via the pipeline)
+# Raw input CSV (regenerate via the pipeline; never needed by the deployed
+# server image, which only reads the two files below)
 /data/spotify-tracks.csv
-/server/data/features.json
+
+# server/data/features.json and server/data/clusters.json are intentionally
+# NOT ignored: Render builds server/Dockerfile straight from this repo (no
+# Postgres/pipeline step in production), so these generated files have to be
+# committed for the deployed image to have any data to serve.
 
 # Compiled binaries
 /server/recommender

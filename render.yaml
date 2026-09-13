@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: harmony-recommender
+    runtime: docker
+    plan: free
+    rootDir: server
+    healthCheckPath: /health
