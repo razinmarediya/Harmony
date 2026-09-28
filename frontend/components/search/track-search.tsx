@@ -62,7 +62,7 @@ export function TrackSearch({ onSelect, disabled }: TrackSearchProps) {
         onValueChange={setQuery}
         disabled={disabled}
         placeholder="Search for a song..."
-        className="font-display h-auto w-full border-0 border-border border-b-2 bg-transparent px-0 py-4 text-4xl leading-tight text-foreground outline-none placeholder:text-muted-foreground/50 focus:border-primary md:text-6xl"
+        className="font-display h-auto w-full border-0 border-border border-b-2 bg-transparent px-0 py-4 text-4xl font-black leading-none tracking-tight text-foreground outline-none placeholder:text-muted-foreground/50 focus:border-primary sm:text-5xl md:text-6xl lg:text-7xl"
         // cmdk sets an inline caret-color style on the client once it
         // attaches its internal selection logic, which the server render
         // can't know about -- a real but harmless hydration mismatch on

@@ -42,7 +42,7 @@ export function TrackHeader({ track }: TrackHeaderProps) {
             <StatReadout label="BPM" value={Math.round(track.tempo_bpm).toString()} />
             <StatReadout label="Energy" value={`${track.energy}%`} />
             <StatReadout label="Dance" value={`${track.danceability}%`} />
-            <StatReadout label="Mood" value={`${track.valence}%`} accentClassName="text-mood" />
+            <StatReadout label="Mood" value={`${track.valence}%`} />
           </div>
 
           <div className="mt-5 flex flex-wrap items-center gap-5">

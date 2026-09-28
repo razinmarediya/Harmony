@@ -50,7 +50,7 @@ export function TrackRowBase({
         {index}
       </span>
 
-      <CoverTile trackId={trackId} size={36} />
+      <CoverTile trackId={trackId} size={36} accented={indexAccent} />
 
       <div className="min-w-0 flex-1">
         <Link
@@ -63,10 +63,10 @@ export function TrackRowBase({
       </div>
 
       <div className="hidden shrink-0 items-center gap-5 lg:flex">
-        <StatReadout label="BPM" value={Math.round(tempoBpm).toString()} />
-        <StatReadout label="NRG" value={`${energy}%`} />
-        <StatReadout label="Dance" value={`${danceability}%`} />
-        <StatReadout label="Mood" value={`${valence}%`} accentClassName="text-mood" />
+        <StatReadout label="BPM" value={Math.round(tempoBpm).toString()} accent={indexAccent} />
+        <StatReadout label="NRG" value={`${energy}%`} accent={indexAccent} />
+        <StatReadout label="Dance" value={`${danceability}%`} accent={indexAccent} />
+        <StatReadout label="Mood" value={`${valence}%`} accent={indexAccent} />
       </div>
 
       {trailing}

@@ -3,50 +3,51 @@
 @import "shadcn/tailwind.css";
 
 :root {
-  /* "Record shop liner notes" -- paper/ink/vermilion. Light theme only:
-     no dark-mode variant. Structure comes from hairline rules (--border),
-     not from card surfaces, so --card/--popover stay the same paper tone
-     as --background rather than a distinct "elevated" shade. */
-  --background: #f1ebdd; /* paper */
-  --foreground: #1b1712; /* ink */
+  /* Dark editorial palette (re-themed from the original "record shop
+     liner notes" light version -- same structure, hairlines, tabbed
+     rail, mono stat clusters, cover-tile system, just re-paletted).
+     Light theme only: no dark-mode variant. Structure comes from
+     hairline rules (--border), not from card surfaces, so --card/
+     --popover stay the same near-black as --background rather than a
+     distinct "elevated" shade. */
+  --background: #12100f; /* near-black, not pure black */
+  --foreground: #d8d4cf; /* warm light gray */
 
-  --card: #f1ebdd;
-  --card-foreground: #1b1712;
-  --popover: #f1ebdd;
-  --popover-foreground: #1b1712;
+  --card: #12100f;
+  --card-foreground: #d8d4cf;
+  --popover: #12100f;
+  --popover-foreground: #d8d4cf;
 
-  /* vermilion -- the one loud accent, used sparingly (active nav item,
-     the top result, primary buttons). Never used for plain body text. */
-  --primary: #d9432b;
-  --primary-foreground: #f1ebdd;
+  /* dusty rose -- the one accent, used sparingly and ONLY in: the active
+     sidebar nav marker/underline, the #1 ranked row's numbers and cover-
+     tile ring, and primary buttons. Every other row stays neutral --
+     never used for plain body text or as a second/third repeated color. */
+  --primary: #c9a69c;
+  --primary-foreground: #12100f;
 
-  /* A slightly deeper paper tone for secondary surfaces (e.g. a
+  /* A step up from --background for secondary surfaces (e.g. a
      secondary button's fill) -- still flat, no gradient, just a shade
      step so it reads as a surface without becoming a "card". */
-  --secondary: #e8e1d2;
-  --secondary-foreground: #1b1712;
+  --secondary: #1e1a18;
+  --secondary-foreground: #d8d4cf;
 
-  --muted: #e8e1d2;
-  --muted-foreground: #8a8172; /* secondary text */
-  --accent: #e8e1d2;
-  --accent-foreground: #1b1712;
+  --muted: #1e1a18;
+  --muted-foreground: #988686; /* warm taupe -- secondary text */
+  --accent: #1e1a18;
+  --accent-foreground: #d8d4cf;
 
-  /* Errors reuse the one accent rather than introducing a second red --
+  /* Errors reuse the one accent rather than introducing a second color --
      "used sparingly" doesn't mean "used exactly once", and this app has
      no other destructive/error surface worth a whole extra hue. */
-  --destructive: #d9432b;
-  --destructive-foreground: #f1ebdd;
+  --destructive: #c9a69c;
+  --destructive-foreground: #12100f;
 
-  /* Hairline rules: ink at ~18% opacity, doing the structural work that
-     card borders/shadows would otherwise do. */
-  --border: rgba(27, 23, 18, 0.18);
-  --input: rgba(27, 23, 18, 0.18);
-  --ring: rgba(217, 66, 43, 0.45);
-
-  /* Data-viz-only token: mood/valence readouts. Never a UI action color.
-     Reuses --muted-foreground rather than a new hue, so the palette
-     stays exactly paper/ink/vermilion/muted. */
-  --mood: #8a8172;
+  /* Hairline rules: the light foreground gray at ~13% opacity, doing the
+     structural work that card borders/shadows would otherwise do --
+     never the accent color. */
+  --border: rgba(216, 212, 207, 0.13);
+  --input: rgba(216, 212, 207, 0.13);
+  --ring: rgba(201, 166, 156, 0.45);
 
   --radius: 3px; /* 2-4px range, not shadcn's default 0.5rem */
 }
@@ -71,7 +72,6 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
-  --color-mood: var(--mood);
 
   --radius-sm: calc(var(--radius) * 0.67);
   --radius-md: calc(var(--radius) * 0.83);

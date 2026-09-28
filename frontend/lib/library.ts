@@ -11,15 +11,18 @@ const DEFAULT_PLAYLIST: Playlist = { name: "My Library", tracks: [] };
 // none of that should crash the page. On any failure this falls back to
 // an in-memory-only playlist for the session.
 
+// Always returns a fresh object, never the DEFAULT_PLAYLIST singleton --
+// see the getSnapshot/getServerSnapshot note below for why that reference
+// distinction matters even when the resulting playlist is empty.
 function readFromStorage(): Playlist {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_PLAYLIST;
+    if (!raw) return { name: DEFAULT_PLAYLIST.name, tracks: [] };
     const parsed = JSON.parse(raw) as Partial<Playlist>;
-    if (!parsed || !Array.isArray(parsed.tracks)) return DEFAULT_PLAYLIST;
+    if (!parsed || !Array.isArray(parsed.tracks)) return { name: DEFAULT_PLAYLIST.name, tracks: [] };
     return { name: parsed.name || DEFAULT_PLAYLIST.name, tracks: parsed.tracks };
   } catch {
-    return DEFAULT_PLAYLIST;
+    return { name: DEFAULT_PLAYLIST.name, tracks: [] };
   }
 }
 
@@ -49,6 +52,14 @@ const listeners = new Set<() => void>();
 
 function getSnapshot(): Playlist {
   if (!cacheLoaded) {
+    // readFromStorage() always returns a fresh object (see above), so this
+    // is guaranteed to differ by reference from getServerSnapshot()'s
+    // DEFAULT_PLAYLIST below -- useSyncExternalStore decides whether to
+    // re-render by comparing references (Object.is), and an *empty*
+    // real playlist would otherwise be indistinguishable from the SSR
+    // placeholder (same shape, and reusing the DEFAULT_PLAYLIST constant
+    // for both would make them the literal same object), silently
+    // skipping the post-hydration re-render that flips `loaded` to true.
     cache = readFromStorage();
     cacheLoaded = true;
   }

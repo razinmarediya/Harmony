@@ -20,9 +20,9 @@ export function SiteNav() {
 
   return (
     <>
-      {/* Desktop: narrow left rail, text-only nav, vermilion marker + underline for the active route. */}
+      {/* Desktop: narrow left rail, text-only nav, accent marker + underline for the active route. */}
       <nav className="hidden shrink-0 flex-col border-border border-r px-8 py-10 md:flex md:w-56">
-        <Link href="/" className="font-display text-2xl leading-none tracking-tight">
+        <Link href="/" className="font-display font-bold text-xl uppercase leading-none tracking-widest">
           Harmony
         </Link>
         <ul className="mt-12 flex flex-col gap-4">
@@ -52,7 +52,7 @@ export function SiteNav() {
 
       {/* Mobile: top wordmark + a text-only tab row, no drawer/hamburger. */}
       <div className="flex flex-col border-border border-b px-6 py-5 md:hidden">
-        <Link href="/" className="font-display text-xl leading-none tracking-tight">
+        <Link href="/" className="font-display font-bold text-lg uppercase leading-none tracking-widest">
           Harmony
         </Link>
         <ul className="mt-4 flex gap-6">
