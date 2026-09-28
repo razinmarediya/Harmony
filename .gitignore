@@ -1,17 +1,31 @@
-# Raw input CSV (regenerate via the pipeline; never needed by the deployed
-# server image, which only reads the two files below)
-/data/spotify-tracks.csv
+# Raw input CSVs/zips (regenerate via the pipeline; never needed by the
+# deployed server image). At 1.2M-song-dataset scale this is a 330MB CSV
+# plus a 102MB zip -- ignore the whole folder, not just one filename.
+/data/
 
-# server/data/features.json and server/data/clusters.json are intentionally
-# NOT ignored: Render builds server/Dockerfile straight from this repo (no
-# Postgres/pipeline step in production), so these generated files have to be
-# committed for the deployed image to have any data to serve.
+# server/data/features.json (255MB) and server/data/vectors.bin (41MB) are
+# intentionally ignored at this dataset's scale -- too large to commit.
+# NOTE: this changes the deployment story. Render previously built
+# server/Dockerfile straight from this repo with no Postgres/pipeline step
+# in production, relying on these files being committed. With them
+# ignored, that deploy path has no data to serve until it's given another
+# way to obtain them (e.g. a build-time fetch step, or running the
+# pipeline as part of deploy) -- see the README.
+# server/data/clusters.json is small (a handful of cluster summaries) and
+# stays committed.
+/server/data/features.json
+/server/data/vectors.bin
 
 # Compiled binaries
 /server/recommender
 /server/recommender.exe
+/server/spotify-recommender
 *.exe
 *.test
+
+# Local dev server logs
+/frontend/dev-out.log
+/frontend/dev-err.log
 
 # Python
 __pycache__/

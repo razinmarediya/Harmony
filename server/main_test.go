@@ -5,21 +5,36 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 )
 
 func fixtureCatalog() *Catalog {
 	tracks := []Track{
-		{TrackID: "1", TrackName: "Bohemian Rhapsody", Artists: "Queen", Genre: "rock", TempoBPM: 144.0, Energy: 55, Danceability: 40, Valence: 30, Vector: []float64{1, 0}, ClusterID: 0},
-		{TrackID: "2", TrackName: "Yesterday", Artists: "The Beatles", Genre: "pop", TempoBPM: 96.5, Energy: 20, Danceability: 45, Valence: 25, Vector: []float64{1, 0}, ClusterID: 0},
-		{TrackID: "3", TrackName: "Radio Ga Ga", Artists: "Queen", Genre: "rock", TempoBPM: 138.0, Energy: 60, Danceability: 50, Valence: 45, Vector: []float64{0, 1}, ClusterID: 1},
-		{TrackID: "4", TrackName: "Someone Like You", Artists: "Adele", Genre: "pop", TempoBPM: 67.0, Energy: 15, Danceability: 30, Valence: 10, Vector: []float64{-1, 0}, ClusterID: 1},
+		{TrackID: "1", TrackName: "Bohemian Rhapsody", Artists: "Queen", Genre: "rock", TempoBPM: 144.0, Energy: 55, Danceability: 40, Valence: 30, ClusterID: 0},
+		{TrackID: "2", TrackName: "Yesterday", Artists: "The Beatles", Genre: "pop", TempoBPM: 96.5, Energy: 20, Danceability: 45, Valence: 25, ClusterID: 0},
+		{TrackID: "3", TrackName: "Radio Ga Ga", Artists: "Queen", Genre: "rock", TempoBPM: 138.0, Energy: 60, Danceability: 50, Valence: 45, ClusterID: 1},
+		{TrackID: "4", TrackName: "Someone Like You", Artists: "Adele", Genre: "pop", TempoBPM: 67.0, Energy: 15, Danceability: 30, Valence: 10, ClusterID: 1},
+	}
+	// Padded to vectorDim (9) with trailing zeros -- only the first two
+	// dimensions are non-zero, preserving the orthogonal/opposite/identical
+	// geometry the tests below rely on. Already unit length, matching what
+	// the real pipeline exports.
+	rows := [][]float32{
+		{1, 0, 0, 0, 0, 0, 0, 0, 0},
+		{1, 0, 0, 0, 0, 0, 0, 0, 0},
+		{0, 1, 0, 0, 0, 0, 0, 0, 0},
+		{-1, 0, 0, 0, 0, 0, 0, 0, 0},
+	}
+	vectors := make([]float32, 0, len(rows)*vectorDim)
+	for _, row := range rows {
+		vectors = append(vectors, row...)
 	}
 	idIndex := make(map[string]int, len(tracks))
 	for i, t := range tracks {
 		idIndex[t.TrackID] = i
 	}
-	return &Catalog{tracks: tracks, idIndex: idIndex}
+	return &Catalog{tracks: tracks, vectors: vectors, idIndex: idIndex, searchIndex: buildSearchIndex(tracks)}
 }
 
 func TestSearch_MatchesByTrackNameCaseInsensitive(t *testing.T) {
@@ -60,6 +75,45 @@ func TestSearch_ResultDoesNotIncludeVector(t *testing.T) {
 	want := SearchResult{TrackID: "1", TrackName: "Bohemian Rhapsody", Artists: "Queen", Genre: "rock"}
 	if results[0] != want {
 		t.Fatalf("expected %+v, got %+v", want, results[0])
+	}
+}
+
+func TestSearch_MatchesCollaboratorViaSemicolonSplitArtists(t *testing.T) {
+	tracks := []Track{{TrackID: "1", TrackName: "Under Pressure", Artists: "Freddie Mercury;David Bowie", Genre: "rock"}}
+	c := &Catalog{
+		tracks:      tracks,
+		idIndex:     map[string]int{"1": 0},
+		searchIndex: buildSearchIndex(tracks),
+	}
+	results := c.search("David Bowie", 20)
+	if len(results) != 1 || results[0].TrackID != "1" {
+		t.Fatalf("expected collaborator match, got %+v", results)
+	}
+}
+
+func TestSearch_ArtistWordBoundaryRejectsPartialWordMatch(t *testing.T) {
+	tracks := []Track{{TrackID: "1", TrackName: "Some Song", Artists: "Drakeford", Genre: "pop"}}
+	c := &Catalog{
+		tracks:      tracks,
+		idIndex:     map[string]int{"1": 0},
+		searchIndex: buildSearchIndex(tracks),
+	}
+	results := c.search("Drake", 20)
+	if len(results) != 0 {
+		t.Fatalf("expected no match for a partial-word artist name, got %+v", results)
+	}
+}
+
+func TestSearch_ArtistMatchIsCaseInsensitive(t *testing.T) {
+	tracks := []Track{{TrackID: "1", TrackName: "Song", Artists: "Drake", Genre: "hip-hop"}}
+	c := &Catalog{
+		tracks:      tracks,
+		idIndex:     map[string]int{"1": 0},
+		searchIndex: buildSearchIndex(tracks),
+	}
+	results := c.search("drake", 20)
+	if len(results) != 1 {
+		t.Fatalf("expected case-insensitive match, got %+v", results)
 	}
 }
 
@@ -124,6 +178,40 @@ func TestSimilarHandler_IncludesRawAudioFeatures(t *testing.T) {
 	}
 }
 
+func TestSimilarHandler_KCappedAtMax(t *testing.T) {
+	// A catalog bigger than maxSimilarK, so an uncapped k could actually
+	// return more than the cap (and, in production, force a huge
+	// make(scoredHeap, 0, k) allocation per worker) if the cap were missing.
+	n := maxSimilarK + 50
+	tracks := make([]Track, n)
+	vectors := make([]float32, 0, n*vectorDim)
+	for i := 0; i < n; i++ {
+		tracks[i] = Track{TrackID: strconv.Itoa(i)}
+		row := make([]float32, vectorDim)
+		row[0] = 1
+		vectors = append(vectors, row...)
+	}
+	idIndex := make(map[string]int, n)
+	for i, t := range tracks {
+		idIndex[t.TrackID] = i
+	}
+	c := &Catalog{tracks: tracks, vectors: vectors, idIndex: idIndex}
+
+	req := httptest.NewRequest(http.MethodGet, "/similar?track_id=0&k=999999", nil)
+	rec := httptest.NewRecorder()
+	c.similarHandler(rec, req)
+
+	var body struct {
+		Results []Match `json:"results"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatalf("decoding response: %v", err)
+	}
+	if len(body.Results) != maxSimilarK {
+		t.Fatalf("expected k capped at %d, got %d results", maxSimilarK, len(body.Results))
+	}
+}
+
 func TestSearchHandler_LimitCappedAt100(t *testing.T) {
 	c := fixtureCatalog()
 	req := httptest.NewRequest(http.MethodGet, "/search?q=a&limit=999", nil)
@@ -140,29 +228,33 @@ func TestSearchHandler_LimitCappedAt100(t *testing.T) {
 	}
 }
 
-func TestCosineSimilarity_IdenticalVectorsScoreOne(t *testing.T) {
-	got := cosineSimilarity([]float64{1, 0}, []float64{1, 0})
+// dotProduct is only meaningful as a cosine-similarity stand-in when both
+// inputs are unit length (as the real pipeline guarantees via
+// unit_normalize) -- these fixtures all use unit vectors, same as before.
+
+func TestDotProduct_IdenticalUnitVectorsScoreOne(t *testing.T) {
+	got := dotProduct([]float32{1, 0}, []float32{1, 0})
 	if math.Abs(got-1.0) > 1e-9 {
 		t.Fatalf("expected 1.0, got %v", got)
 	}
 }
 
-func TestCosineSimilarity_OrthogonalVectorsScoreZero(t *testing.T) {
-	got := cosineSimilarity([]float64{1, 0}, []float64{0, 1})
+func TestDotProduct_OrthogonalUnitVectorsScoreZero(t *testing.T) {
+	got := dotProduct([]float32{1, 0}, []float32{0, 1})
 	if math.Abs(got) > 1e-9 {
 		t.Fatalf("expected 0.0, got %v", got)
 	}
 }
 
-func TestCosineSimilarity_OppositeVectorsScoreNegativeOne(t *testing.T) {
-	got := cosineSimilarity([]float64{1, 0}, []float64{-1, 0})
+func TestDotProduct_OppositeUnitVectorsScoreNegativeOne(t *testing.T) {
+	got := dotProduct([]float32{1, 0}, []float32{-1, 0})
 	if math.Abs(got-(-1.0)) > 1e-9 {
 		t.Fatalf("expected -1.0, got %v", got)
 	}
 }
 
-func TestCosineSimilarity_ZeroVectorScoresZero(t *testing.T) {
-	got := cosineSimilarity([]float64{0, 0}, []float64{1, 0})
+func TestDotProduct_ZeroVectorScoresZero(t *testing.T) {
+	got := dotProduct([]float32{0, 0}, []float32{1, 0})
 	if got != 0 {
 		t.Fatalf("expected 0.0, got %v", got)
 	}
@@ -207,6 +299,40 @@ func TestNearestNeighbors_RespectsK(t *testing.T) {
 	}
 	if matches[0].TrackID != "2" {
 		t.Fatalf("expected the single most similar track (2), got %q", matches[0].TrackID)
+	}
+}
+
+func TestNearestNeighbors_HeapFindsTrueTopKFromUnsortedInput(t *testing.T) {
+	// Candidate scores deliberately out of order (not sorted by track
+	// index), so a bug that just kept "the first k seen" instead of the
+	// true top-k would fail this.
+	ids := []string{"a", "b", "c", "d", "e", "f"}
+	scores := []float32{0.2, 0.9, -0.5, 0.6, 0.1, 0.95}
+
+	tracks := []Track{{TrackID: "seed"}}
+	vectors := append([]float32{}, 1, 0, 0, 0, 0, 0, 0, 0, 0) // seed vector
+	for i, id := range ids {
+		tracks = append(tracks, Track{TrackID: id})
+		row := make([]float32, vectorDim)
+		row[0] = scores[i]
+		vectors = append(vectors, row...)
+	}
+	idIndex := make(map[string]int, len(tracks))
+	for i, t := range tracks {
+		idIndex[t.TrackID] = i
+	}
+	c := &Catalog{tracks: tracks, vectors: vectors, idIndex: idIndex}
+
+	matches := c.nearestNeighbors(0, 3)
+
+	if len(matches) != 3 {
+		t.Fatalf("expected 3 matches, got %d", len(matches))
+	}
+	wantOrder := []string{"f", "b", "d"} // scores 0.95, 0.9, 0.6 -- the true top 3
+	for i, want := range wantOrder {
+		if matches[i].TrackID != want {
+			t.Fatalf("position %d: expected %q, got %q (full: %+v)", i, want, matches[i].TrackID, matches)
+		}
 	}
 }
 

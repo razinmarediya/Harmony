@@ -7,12 +7,15 @@
 package main
 
 import (
+	"container/heap"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
 	"math"
 	"net/http"
 	"os"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -21,18 +24,24 @@ import (
 	"time"
 )
 
-// Track is one row of the exported feature file.
+// vectorDim is the number of audio features per track (see
+// pipeline/clean_and_export.py's FEATURE_COLUMNS) -- the fixed row width
+// of the flat vectors.bin file.
+const vectorDim = 9
+
+// Track is one row of the exported feature file. The feature vector itself
+// lives in Catalog.vectors (a flat binary file, loaded separately) rather
+// than here -- see Catalog.vectorAt.
 type Track struct {
-	TrackID      string    `json:"track_id"`
-	TrackName    string    `json:"track_name"`
-	Artists      string    `json:"artists"`
-	Genre        string    `json:"genre"`
-	Vector       []float64 `json:"vector"`
-	TempoBPM     float64   `json:"tempo_bpm"`
-	Energy       int       `json:"energy"`
-	Danceability int       `json:"danceability"`
-	Valence      int       `json:"valence"`
-	ClusterID    int       `json:"cluster_id"`
+	TrackID      string  `json:"track_id"`
+	TrackName    string  `json:"track_name"`
+	Artists      string  `json:"artists"`
+	Genre        string  `json:"genre"`
+	TempoBPM     float64 `json:"tempo_bpm"`
+	Energy       int     `json:"energy"`
+	Danceability int     `json:"danceability"`
+	Valence      int     `json:"valence"`
+	ClusterID    int     `json:"cluster_id"`
 }
 
 // Match is a scored search result returned to the client. It carries the
@@ -90,10 +99,42 @@ type ClustersFile struct {
 
 // Catalog holds the full track list plus an id -> index lookup, built once
 // at startup and read-only afterward (safe to share across goroutines).
+// vectors is one flat []float32 (length len(tracks)*vectorDim) rather than
+// a []float64 slice per track -- a single allocation instead of ~1M+ small
+// ones, and float32 halves the bytes read off disk and scanned per search.
 type Catalog struct {
-	tracks   []Track
-	idIndex  map[string]int
-	clusters *ClustersFile // nil until loaded; /genre-clusters degrades to 503 if absent
+	tracks      []Track
+	vectors     []float32
+	idIndex     map[string]int
+	searchIndex []trackSearchIndex // parallel to tracks; precomputed once so /search doesn't ToLower/split per request
+	clusters    *ClustersFile      // nil until loaded; /genre-clusters degrades to 503 if absent
+}
+
+// trackSearchIndex holds the lowercase-normalized strings /search matches
+// against, computed once at load time instead of on every request.
+type trackSearchIndex struct {
+	lowerName    string
+	lowerArtists []string // Artists already split on ';' and lowercased
+}
+
+func buildSearchIndex(tracks []Track) []trackSearchIndex {
+	idx := make([]trackSearchIndex, len(tracks))
+	for i, t := range tracks {
+		idx[i].lowerName = strings.ToLower(t.TrackName)
+		parts := strings.Split(t.Artists, ";")
+		lowerParts := make([]string, len(parts))
+		for j, p := range parts {
+			lowerParts[j] = strings.ToLower(p)
+		}
+		idx[i].lowerArtists = lowerParts
+	}
+	return idx
+}
+
+// vectorAt returns track idx's feature vector as a sub-slice of the flat
+// vectors array -- no per-call allocation.
+func (c *Catalog) vectorAt(idx int) []float32 {
+	return c.vectors[idx*vectorDim : (idx+1)*vectorDim]
 }
 
 func loadCatalog(path string) (*Catalog, error) {
@@ -112,7 +153,29 @@ func loadCatalog(path string) (*Catalog, error) {
 	for i, t := range tracks {
 		idIndex[t.TrackID] = i
 	}
-	return &Catalog{tracks: tracks, idIndex: idIndex}, nil
+	return &Catalog{tracks: tracks, idIndex: idIndex, searchIndex: buildSearchIndex(tracks)}, nil
+}
+
+// loadVectors reads the flat binary float32 vector file produced by
+// pipeline/clean_and_export.py's export_vectors_binary -- numTracks*vectorDim
+// float32s, little-endian, no header. The file's length is validated against
+// numTracks (from the already-loaded metadata JSON) rather than trusting a
+// separate header.
+func loadVectors(path string, numTracks int) ([]float32, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("opening vectors file: %w", err)
+	}
+	wantBytes := numTracks * vectorDim * 4
+	if len(data) != wantBytes {
+		return nil, fmt.Errorf("vectors file is %d bytes, expected %d (%d tracks * %d dims * 4 bytes) -- does it match the loaded features file?",
+			len(data), wantBytes, numTracks, vectorDim)
+	}
+	vectors := make([]float32, numTracks*vectorDim)
+	for i := range vectors {
+		vectors[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4 : i*4+4]))
+	}
+	return vectors, nil
 }
 
 func loadClusters(path string) (*ClustersFile, error) {
@@ -129,35 +192,62 @@ func loadClusters(path string) (*ClustersFile, error) {
 	return &clusters, nil
 }
 
-func cosineSimilarity(a, b []float64) float64 {
-	var dot, normA, normB float64
+// dotProduct is the similarity metric. Vectors are pre-unit-normalized at
+// export time (pipeline's unit_normalize), so the dot product of two of
+// them already equals their cosine similarity -- no norms, no sqrt, no
+// zero-vector guard needed (dot of an all-zero vector is naturally 0).
+func dotProduct(a, b []float32) float64 {
+	var sum float32
 	for i := range a {
-		dot += a[i] * b[i]
-		normA += a[i] * a[i]
-		normB += b[i] * b[i]
+		sum += a[i] * b[i]
 	}
-	if normA == 0 || normB == 0 {
-		return 0
+	return float64(sum)
+}
+
+type scored struct {
+	idx   int
+	score float64
+}
+
+// scoredHeap is a min-heap by score: the root is always the current lowest
+// score, so it backs a bounded top-k window (see pushBounded).
+type scoredHeap []scored
+
+func (h scoredHeap) Len() int            { return len(h) }
+func (h scoredHeap) Less(i, j int) bool  { return h[i].score < h[j].score }
+func (h scoredHeap) Swap(i, j int)       { h[i], h[j] = h[j], h[i] }
+func (h *scoredHeap) Push(x any)         { *h = append(*h, x.(scored)) }
+func (h *scoredHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
+// pushBounded keeps h at size <= k, holding the k highest-scoring items
+// seen so far -- O(log k) per candidate instead of collecting everything
+// and doing a full O(m log m) sort at the end.
+func pushBounded(h *scoredHeap, s scored, k int) {
+	if h.Len() < k {
+		heap.Push(h, s)
+	} else if h.Len() > 0 && s.score > (*h)[0].score {
+		heap.Pop(h)
+		heap.Push(h, s)
 	}
-	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
 }
 
 // nearestNeighbors runs the similarity search in parallel across
 // runtime.NumCPU() goroutines, each scanning a contiguous slice of the
-// catalog, then merges the per-worker top-k candidates into a single
-// ranked result.
+// catalog into its own bounded top-k heap, then merges the per-worker
+// results into a single ranked top-k.
 func (c *Catalog) nearestNeighbors(targetIdx, k int) []Match {
-	target := c.tracks[targetIdx].Vector
+	target := c.vectorAt(targetIdx)
 	numWorkers := runtime.NumCPU()
 	n := len(c.tracks)
 	chunkSize := (n + numWorkers - 1) / numWorkers
 
-	type scored struct {
-		idx   int
-		score float64
-	}
-
-	resultsCh := make(chan []scored, numWorkers)
+	resultsCh := make(chan scoredHeap, numWorkers)
 	var wg sync.WaitGroup
 
 	for w := 0; w < numWorkers; w++ {
@@ -173,18 +263,15 @@ func (c *Catalog) nearestNeighbors(targetIdx, k int) []Match {
 		wg.Add(1)
 		go func(start, end int) {
 			defer wg.Done()
-			local := make([]scored, 0, end-start)
+			h := make(scoredHeap, 0, k)
 			for i := start; i < end; i++ {
 				if i == targetIdx {
 					continue
 				}
-				local = append(local, scored{i, cosineSimilarity(target, c.tracks[i].Vector)})
+				pushBounded(&h, scored{i, dotProduct(target, c.vectorAt(i))}, k)
 			}
-			sort.Slice(local, func(a, b int) bool { return local[a].score > local[b].score })
-			if len(local) > k {
-				local = local[:k]
-			}
-			resultsCh <- local
+			sort.Slice(h, func(a, b int) bool { return h[a].score > h[b].score })
+			resultsCh <- h
 		}(start, end)
 	}
 
@@ -193,14 +280,13 @@ func (c *Catalog) nearestNeighbors(targetIdx, k int) []Match {
 		close(resultsCh)
 	}()
 
-	var merged []scored
+	merged := make(scoredHeap, 0, k)
 	for r := range resultsCh {
-		merged = append(merged, r...)
+		for _, s := range r {
+			pushBounded(&merged, s, k)
+		}
 	}
 	sort.Slice(merged, func(a, b int) bool { return merged[a].score > merged[b].score })
-	if len(merged) > k {
-		merged = merged[:k]
-	}
 
 	out := make([]Match, len(merged))
 	for i, s := range merged {
@@ -220,13 +306,41 @@ func (c *Catalog) nearestNeighbors(targetIdx, k int) []Match {
 	return out
 }
 
-// search does a case-insensitive substring match against track name and
-// artists, returning up to limit results in catalog order.
+// search does a case-insensitive substring match against track name, and a
+// word-boundary match against each ';'-split artist token -- so a query for
+// "Drake" matches a collaborator inside "A;Drake;B" without also matching a
+// mid-word substring like "Drakeford". It still won't distinguish an artist
+// literally named "Drake" from one whose name merely contains the whole word
+// "Drake" (e.g. "Nick Drake") -- that's an inherent limit of word-boundary
+// matching, not a bug in this regex.
+//
+// Matches against c.searchIndex's precomputed lowercase strings rather than
+// lowercasing/splitting Artists on every call -- at ~1.1M tracks, a rare
+// query (few early matches, so the loop can't exit early) was taking
+// several hundred ms redone per request. The regex only runs on artist
+// tokens that already passed a cheap strings.Contains pre-filter, since
+// most tokens can't possibly match and compiled-regex matching is far
+// pricier than a substring check.
 func (c *Catalog) search(query string, limit int) []SearchResult {
 	q := strings.ToLower(query)
+	artistRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(q) + `\b`) // q is already lowercased, matched against lowercase tokens
 	results := make([]SearchResult, 0, limit)
-	for _, t := range c.tracks {
-		if strings.Contains(strings.ToLower(t.TrackName), q) || strings.Contains(strings.ToLower(t.Artists), q) {
+	for i, t := range c.tracks {
+		idx := c.searchIndex[i]
+		nameMatch := strings.Contains(idx.lowerName, q)
+		artistMatch := false
+		if !nameMatch {
+			for _, lowerArtist := range idx.lowerArtists {
+				if !strings.Contains(lowerArtist, q) {
+					continue // can't possibly match the word-boundary regex either
+				}
+				if artistRe.MatchString(lowerArtist) {
+					artistMatch = true
+					break
+				}
+			}
+		}
+		if nameMatch || artistMatch {
 			results = append(results, SearchResult{
 				TrackID:   t.TrackID,
 				TrackName: t.TrackName,
@@ -241,6 +355,12 @@ func (c *Catalog) search(query string, limit int) []SearchResult {
 	return results
 }
 
+// maxSimilarK bounds the k a client can request. nearestNeighbors allocates
+// a make(scoredHeap, 0, k) per worker goroutine, so an unbounded k (e.g. a
+// huge or malicious query param) would let one request force a large
+// allocation on every worker.
+const maxSimilarK = 100
+
 func (c *Catalog) similarHandler(w http.ResponseWriter, r *http.Request) {
 	trackID := r.URL.Query().Get("track_id")
 	if trackID == "" {
@@ -252,6 +372,9 @@ func (c *Catalog) similarHandler(w http.ResponseWriter, r *http.Request) {
 		if parsed, err := strconv.Atoi(kStr); err == nil && parsed > 0 {
 			k = parsed
 		}
+	}
+	if k > maxSimilarK {
+		k = maxSimilarK
 	}
 
 	idx, ok := c.idIndex[trackID]
@@ -370,6 +493,17 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to load catalog: %v", err)
 	}
+
+	vectorsPath := os.Getenv("VECTORS_PATH")
+	if vectorsPath == "" {
+		vectorsPath = "data/vectors.bin"
+	}
+	log.Printf("loading vectors from %s...", vectorsPath)
+	vectors, err := loadVectors(vectorsPath, len(catalog.tracks))
+	if err != nil {
+		log.Fatalf("failed to load vectors: %v", err)
+	}
+	catalog.vectors = vectors
 	log.Printf("loaded %d tracks, %d CPU workers available", len(catalog.tracks), runtime.NumCPU())
 
 	clustersPath := os.Getenv("CLUSTERS_PATH")

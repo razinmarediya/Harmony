@@ -7,8 +7,9 @@ Flow:
      version of near-duplicate tracks.
   3. Pull the cleaned table into pandas, engineer + normalize the audio
      feature vectors (optionally reduce dimensionality with PCA).
-  4. Export track metadata + normalized vectors as a flat JSON file the
-     Go server loads directly at startup (no ML runtime needed in Go).
+  4. Export unit-normalized vectors as a flat binary float32 file and
+     track metadata as JSON -- both loaded directly by the Go server at
+     startup (no ML runtime needed in Go).
 
 Usage:
     export DATABASE_URL=postgresql://spotify:spotify@localhost:5432/spotify
@@ -16,6 +17,7 @@ Usage:
 """
 
 import argparse
+import ast
 import json
 import os
 import sys
@@ -35,10 +37,57 @@ RAW_TABLE = "tracks_raw"
 CLEAN_TABLE = "tracks"
 
 
+def parse_artists(raw):
+    """
+    Normalizes an `artists` cell to the ';'-joined convention the rest of
+    the pipeline (and the Go server's /search) expects. Source CSVs vary:
+    some already use "A;B", others (e.g. the 1.2M-song dataset) store a
+    Python-list-repr string like "['A', 'B']". Malformed list strings fall
+    back to the raw value rather than crashing a million-row run; an empty
+    list becomes None so the existing fillna("Unknown Artist") catches it
+    the same way a genuinely-missing cell would.
+    """
+    if not isinstance(raw, str):
+        return raw
+    s = raw.strip()
+    if s.startswith("[") and s.endswith("]"):
+        try:
+            parsed = ast.literal_eval(s)
+        except (ValueError, SyntaxError):
+            return raw
+        if isinstance(parsed, (list, tuple)):
+            joined = ";".join(str(a) for a in parsed)
+            return joined if joined else None
+    return raw
+
+
+def normalize_raw_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Adapts source-CSV-specific column names/conventions to the schema
+    clean_with_sql's fixed SELECT list expects, so the SQL step doesn't
+    need to change per dataset. Safe to run on a CSV that already matches
+    the expected schema -- rename() ignores missing keys, and each added
+    column is only added if genuinely absent.
+    """
+    df = df.rename(columns={"id": "track_id", "name": "track_name", "album": "album_name"})
+    if "artists" in df.columns:
+        df["artists"] = df["artists"].apply(parse_artists)
+    if "popularity" not in df.columns:
+        df["popularity"] = 0
+    if "track_genre" not in df.columns:
+        df["track_genre"] = "Unknown"
+    if "year" not in df.columns:
+        df["year"] = 0
+    return df
+
+
 def load_raw_csv_to_postgres(engine, csv_path: str) -> None:
     print(f"[1/6] Loading {csv_path} into Postgres staging table '{RAW_TABLE}'...")
     df = pd.read_csv(csv_path, keep_default_na=False, na_values=[""])
-    df.to_sql(RAW_TABLE, engine, if_exists="replace", index=False)
+    df = normalize_raw_columns(df)
+    # chunksize+method="multi" batches INSERTs instead of one row at a time --
+    # the difference between minutes and hours at ~1.2M rows.
+    df.to_sql(RAW_TABLE, engine, if_exists="replace", index=False, chunksize=10_000, method="multi")
     print(f"      -> {len(df):,} raw rows loaded")
 
 
@@ -58,17 +107,19 @@ def clean_with_sql(engine) -> None:
                 track_id, artists, album_name, track_name, popularity,
                 duration_ms, explicit, danceability, energy, key, loudness,
                 mode, speechiness, acousticness, instrumentalness, liveness,
-                valence, tempo, time_signature, track_genre
+                valence, tempo, time_signature, track_genre, year
             FROM {RAW_TABLE}
             WHERE danceability + energy + acousticness > 0  -- drop zero-vector rows
-            ORDER BY artists, track_name, popularity DESC
+            -- year DESC tie-breaks datasets with no real popularity signal
+            -- (falls back to a no-op tie when popularity is present and distinct)
+            ORDER BY artists, track_name, popularity DESC, year DESC
         """))
     with engine.connect() as conn:
         n = conn.execute(text(f"SELECT COUNT(*) FROM {CLEAN_TABLE}")).scalar()
     print(f"      -> {n:,} rows after dedup/filter")
 
 
-def engineer_features(engine) -> pd.DataFrame:
+def engineer_features(engine) -> tuple[pd.DataFrame, np.ndarray]:
     print("[3/6] Pulling clean table into pandas, normalizing feature vectors...")
     df = pd.read_sql(f"SELECT * FROM {CLEAN_TABLE}", engine)
 
@@ -80,22 +131,17 @@ def engineer_features(engine) -> pd.DataFrame:
     # the distance calculation used by the Go server's k-NN search.
     means = df[FEATURE_COLUMNS].mean()
     stds = df[FEATURE_COLUMNS].std().replace(0, 1)
-    normalized = (df[FEATURE_COLUMNS] - means) / stds
-
-    df["vector"] = normalized.values.tolist()
+    # Kept as a single numpy matrix rather than a df["vector"] column of
+    # 1.2M individual Python lists -- cheaper at this scale, and avoids
+    # every downstream step re-materializing it via df["vector"].tolist().
+    matrix = ((df[FEATURE_COLUMNS] - means) / stds).to_numpy()
     print(f"      -> normalized {len(FEATURE_COLUMNS)} features across {len(df):,} tracks")
-    return df
+    return df, matrix
 
 
-def cluster_tracks(df: pd.DataFrame, k: int) -> pd.DataFrame:
-    """
-    K-means over the already-normalized vectors from engineer_features.
-    Reconstructs the feature matrix from the vector column rather than
-    threading a separate normalized-matrix argument through, so this
-    function only depends on engineer_features' existing output shape.
-    """
+def cluster_tracks(df: pd.DataFrame, matrix: np.ndarray, k: int) -> pd.DataFrame:
+    """K-means over the already-normalized vectors from engineer_features."""
     print(f"[4/6] Clustering into {k} groups with k-means over the normalized vectors...")
-    matrix = np.array(df["vector"].tolist())
     km = KMeans(n_clusters=k, n_init=10, random_state=42)
     df = df.copy()
     df["cluster_id"] = km.fit_predict(matrix)
@@ -106,8 +152,30 @@ def cluster_tracks(df: pd.DataFrame, k: int) -> pd.DataFrame:
     return df
 
 
+def unit_normalize(matrix: np.ndarray) -> np.ndarray:
+    """
+    L2-normalizes each row to unit length, as a copy -- callers that still
+    need the original (e.g. clustering, which should keep running on the
+    z-scored-only vectors so its behavior/silhouette score is unaffected)
+    keep using their own matrix. Once every vector has unit length, cosine
+    similarity between two of them is just their dot product, letting the
+    Go server drop the sqrt(normA)*sqrt(normB) division from every
+    pairwise comparison.
+    """
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    norms[norms == 0] = 1  # avoid divide-by-zero; a zero vector stays zero
+    return matrix / norms
+
+
+def export_vectors_binary(matrix: np.ndarray, out_path: str) -> None:
+    print(f"[5/6] Exporting unit-normalized vectors (binary float32) -> {out_path}")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    matrix.astype(np.float32).tofile(out_path)
+    print(f"      -> wrote {len(matrix):,} vectors ({os.path.getsize(out_path) / 1e6:.1f} MB)")
+
+
 def export_for_go(df: pd.DataFrame, out_path: str) -> None:
-    print(f"[5/6] Exporting flat feature file for the Go server -> {out_path}")
+    print(f"[5/6] Exporting track metadata for the Go server -> {out_path}")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     records = [
         {
@@ -115,7 +183,6 @@ def export_for_go(df: pd.DataFrame, out_path: str) -> None:
             "track_name": row.track_name,
             "artists": row.artists,
             "genre": row.track_genre,
-            "vector": row.vector,
             "tempo_bpm": round(row.tempo, 1),
             "energy": round(row.energy * 100),
             "danceability": round(row.danceability * 100),
@@ -133,7 +200,9 @@ def summarize_clusters(df: pd.DataFrame, k: int) -> dict:
     print(f"[6/6] Summarizing {k} clusters...")
     clusters = []
     for cluster_id, group in df.groupby("cluster_id"):
-        samples = group.nlargest(5, "popularity")[["track_id", "track_name", "artists"]]
+        # ["popularity", "year"]: falls back to "5 most recent" when
+        # popularity is a constant placeholder (datasets without one).
+        samples = group.nlargest(5, ["popularity", "year"])[["track_id", "track_name", "artists"]]
         clusters.append({
             "cluster_id": int(cluster_id),
             "size": int(len(group)),
@@ -152,6 +221,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--csv", default="../data/spotify-tracks.csv")
     parser.add_argument("--out", default="../server/data/features.json")
+    parser.add_argument("--vectors-out", default="../server/data/vectors.bin")
     parser.add_argument("--clusters-out", default="../server/data/clusters.json")
     parser.add_argument("--k-clusters", type=int, default=15)
     args = parser.parse_args()
@@ -164,8 +234,9 @@ def main():
     engine = create_engine(db_url)
     load_raw_csv_to_postgres(engine, args.csv)
     clean_with_sql(engine)
-    df = engineer_features(engine)
-    df = cluster_tracks(df, args.k_clusters)
+    df, matrix = engineer_features(engine)
+    df = cluster_tracks(df, matrix, args.k_clusters)  # clusters on z-scored (not unit) vectors
+    export_vectors_binary(unit_normalize(matrix), args.vectors_out)
     export_for_go(df, args.out)
     clusters_summary = summarize_clusters(df, args.k_clusters)
     with open(args.clusters_out, "w") as f:
