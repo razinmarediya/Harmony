@@ -585,6 +585,38 @@ func (c *Catalog) searchHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// trackHandler looks up a single track's own metadata + stats by id --
+// neither /search (text query) nor /similar (returns neighbors' stats,
+// not the seed's own) can do this. The frontend's per-track page uses it
+// to render a track's header when navigated to directly (e.g. clicking a
+// track name in a list), not just when arriving via a fresh /search.
+// Reuses SearchResult's shape rather than a new type -- same fields.
+func (c *Catalog) trackHandler(w http.ResponseWriter, r *http.Request) {
+	trackID := r.URL.Query().Get("track_id")
+	if trackID == "" {
+		http.Error(w, "missing track_id query param", http.StatusBadRequest)
+		return
+	}
+	idx, ok := c.idIndex[trackID]
+	if !ok {
+		http.Error(w, "track_id not found", http.StatusNotFound)
+		return
+	}
+	t := c.tracks[idx]
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(SearchResult{
+		TrackID:      t.TrackID,
+		TrackName:    t.TrackName,
+		Artists:      t.Artists,
+		Genre:        t.Genre,
+		TempoBPM:     t.TempoBPM,
+		Energy:       t.Energy,
+		Danceability: t.Danceability,
+		Valence:      t.Valence,
+	})
+}
+
 func (c *Catalog) genreClustersHandler(w http.ResponseWriter, r *http.Request) {
 	if c.clusters == nil {
 		http.Error(w, "genre clusters not available -- run the pipeline to generate clusters.json", http.StatusServiceUnavailable)
@@ -772,6 +804,7 @@ func main() {
 
 	http.HandleFunc("/similar", withCORS(catalog.similarHandler))
 	http.HandleFunc("/search", withCORS(catalog.searchHandler))
+	http.HandleFunc("/track", withCORS(catalog.trackHandler))
 	http.HandleFunc("/genre-clusters", withCORS(catalog.genreClustersHandler))
 	http.HandleFunc("/recommend", withCORS(catalog.recommendHandler))
 	http.HandleFunc("/mood", withCORS(catalog.moodHandler))

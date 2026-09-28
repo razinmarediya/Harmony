@@ -186,6 +186,66 @@ func TestSearchHandler_IncludesRawAudioFeatures(t *testing.T) {
 	}
 }
 
+func TestTrackHandler_ReturnsTrackByID(t *testing.T) {
+	c := fixtureCatalog()
+	req := httptest.NewRequest(http.MethodGet, "/track?track_id=1", nil)
+	rec := httptest.NewRecorder()
+
+	c.trackHandler(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var got SearchResult
+	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+		t.Fatalf("decoding response: %v", err)
+	}
+	want := SearchResult{
+		TrackID: "1", TrackName: "Bohemian Rhapsody", Artists: "Queen", Genre: "rock",
+		TempoBPM: 144.0, Energy: 55, Danceability: 40, Valence: 30,
+	}
+	if got != want {
+		t.Fatalf("expected %+v, got %+v", want, got)
+	}
+}
+
+func TestTrackHandler_MissingTrackIDReturns400(t *testing.T) {
+	c := fixtureCatalog()
+	req := httptest.NewRequest(http.MethodGet, "/track", nil)
+	rec := httptest.NewRecorder()
+
+	c.trackHandler(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", rec.Code)
+	}
+}
+
+func TestTrackHandler_UnknownTrackIDReturns404(t *testing.T) {
+	c := fixtureCatalog()
+	req := httptest.NewRequest(http.MethodGet, "/track?track_id=nonexistent", nil)
+	rec := httptest.NewRecorder()
+
+	c.trackHandler(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rec.Code)
+	}
+}
+
+func TestTrackHandler_CORSHeadersPresent(t *testing.T) {
+	c := fixtureCatalog()
+	handler := withCORS(c.trackHandler)
+	req := httptest.NewRequest(http.MethodOptions, "/track", nil)
+	rec := httptest.NewRecorder()
+
+	handler(rec, req)
+
+	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("expected CORS header, got %+v", rec.Header())
+	}
+}
+
 func TestSimilarHandler_IncludesRawAudioFeatures(t *testing.T) {
 	c := fixtureCatalog()
 	req := httptest.NewRequest(http.MethodGet, "/similar?track_id=1&k=3", nil)
