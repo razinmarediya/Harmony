@@ -119,7 +119,7 @@ def clean_with_sql(engine) -> None:
     print(f"      -> {n:,} rows after dedup/filter")
 
 
-def engineer_features(engine) -> tuple[pd.DataFrame, np.ndarray]:
+def engineer_features(engine) -> tuple[pd.DataFrame, np.ndarray, pd.Series, pd.Series]:
     print("[3/6] Pulling clean table into pandas, normalizing feature vectors...")
     df = pd.read_sql(f"SELECT * FROM {CLEAN_TABLE}", engine)
 
@@ -128,7 +128,11 @@ def engineer_features(engine) -> tuple[pd.DataFrame, np.ndarray]:
     df[FEATURE_COLUMNS] = df[FEATURE_COLUMNS].fillna(0.0)
 
     # z-score normalize so no single feature (e.g. loudness in dB) dominates
-    # the distance calculation used by the Go server's k-NN search.
+    # the distance calculation used by the Go server's k-NN search. means/
+    # stds are returned too (not just used locally) so they can be exported
+    # for the Go server's /mood endpoint, which needs to convert a raw
+    # target feature profile into this same normalized space at request
+    # time rather than only ever normalizing rows that pass through here.
     means = df[FEATURE_COLUMNS].mean()
     stds = df[FEATURE_COLUMNS].std().replace(0, 1)
     # Kept as a single numpy matrix rather than a df["vector"] column of
@@ -136,7 +140,7 @@ def engineer_features(engine) -> tuple[pd.DataFrame, np.ndarray]:
     # every downstream step re-materializing it via df["vector"].tolist().
     matrix = ((df[FEATURE_COLUMNS] - means) / stds).to_numpy()
     print(f"      -> normalized {len(FEATURE_COLUMNS)} features across {len(df):,} tracks")
-    return df, matrix
+    return df, matrix, means, stds
 
 
 def cluster_tracks(df: pd.DataFrame, matrix: np.ndarray, k: int) -> pd.DataFrame:
@@ -172,6 +176,24 @@ def export_vectors_binary(matrix: np.ndarray, out_path: str) -> None:
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     matrix.astype(np.float32).tofile(out_path)
     print(f"      -> wrote {len(matrix):,} vectors ({os.path.getsize(out_path) / 1e6:.1f} MB)")
+
+
+def export_normalization(means: pd.Series, stds: pd.Series, out_path: str) -> None:
+    """
+    Writes the per-feature z-score means/stds so the Go server can convert
+    a raw feature profile (a /mood target) into this catalog's normalized
+    space the same way this pipeline does, without re-deriving statistics
+    the pipeline already computed.
+    """
+    print(f"Exporting normalization stats -> {out_path}")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    payload = {
+        "features": list(FEATURE_COLUMNS),
+        "means": [float(means[c]) for c in FEATURE_COLUMNS],
+        "stds": [float(stds[c]) for c in FEATURE_COLUMNS],
+    }
+    with open(out_path, "w") as f:
+        json.dump(payload, f)
 
 
 def export_for_go(df: pd.DataFrame, out_path: str) -> None:
@@ -222,6 +244,7 @@ def main():
     parser.add_argument("--csv", default="../data/spotify-tracks.csv")
     parser.add_argument("--out", default="../server/data/features.json")
     parser.add_argument("--vectors-out", default="../server/data/vectors.bin")
+    parser.add_argument("--normalization-out", default="../server/data/normalization.json")
     parser.add_argument("--clusters-out", default="../server/data/clusters.json")
     parser.add_argument("--k-clusters", type=int, default=15)
     args = parser.parse_args()
@@ -234,9 +257,10 @@ def main():
     engine = create_engine(db_url)
     load_raw_csv_to_postgres(engine, args.csv)
     clean_with_sql(engine)
-    df, matrix = engineer_features(engine)
+    df, matrix, means, stds = engineer_features(engine)
     df = cluster_tracks(df, matrix, args.k_clusters)  # clusters on z-scored (not unit) vectors
     export_vectors_binary(unit_normalize(matrix), args.vectors_out)
+    export_normalization(means, stds, args.normalization_out)
     export_for_go(df, args.out)
     clusters_summary = summarize_clusters(df, args.k_clusters)
     with open(args.clusters_out, "w") as f:

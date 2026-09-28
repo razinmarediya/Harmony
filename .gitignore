@@ -11,8 +11,9 @@
 # ignored, that deploy path has no data to serve until it's given another
 # way to obtain them (e.g. a build-time fetch step, or running the
 # pipeline as part of deploy) -- see the README.
-# server/data/clusters.json is small (a handful of cluster summaries) and
-# stays committed.
+# server/data/clusters.json and server/data/normalization.json are both
+# small (a handful of cluster summaries; 9 features' means/stds) and stay
+# committed.
 /server/data/features.json
 /server/data/vectors.bin
 

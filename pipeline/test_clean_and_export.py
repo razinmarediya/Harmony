@@ -101,7 +101,7 @@ def test_engineer_features_z_score_normalizes(engine):
     ])
     cae.clean_with_sql(engine)
 
-    df, matrix = cae.engineer_features(engine)
+    df, matrix, means, stds = cae.engineer_features(engine)
 
     danceability_idx = cae.FEATURE_COLUMNS.index("danceability")
     vectors = {row.track_id: matrix[i] for i, row in enumerate(df.itertuples(index=False))}
@@ -111,6 +111,8 @@ def test_engineer_features_z_score_normalizes(engine):
     expected = 1 / (2**0.5)
     assert vectors["c1"][danceability_idx] == pytest.approx(-expected)
     assert vectors["c2"][danceability_idx] == pytest.approx(expected)
+    assert means["danceability"] == pytest.approx(0.5)
+    assert stds["danceability"] == pytest.approx(0.3 * (2**0.5))
 
 
 def test_export_for_go_includes_raw_audio_features(tmp_path):
@@ -171,6 +173,19 @@ def test_export_vectors_binary_writes_contiguous_float32(tmp_path):
 
     read_back = np.fromfile(out_path, dtype=np.float32).reshape(2, 3)
     assert read_back == pytest.approx(matrix)
+
+
+def test_export_normalization_writes_means_and_stds_in_feature_order(tmp_path):
+    means = pd.Series({c: i * 10.0 for i, c in enumerate(cae.FEATURE_COLUMNS)})
+    stds = pd.Series({c: i + 1.0 for i, c in enumerate(cae.FEATURE_COLUMNS)})
+    out_path = tmp_path / "normalization.json"
+
+    cae.export_normalization(means, stds, str(out_path))
+
+    payload = json.loads(out_path.read_text())
+    assert payload["features"] == list(cae.FEATURE_COLUMNS)
+    assert payload["means"] == [i * 10.0 for i in range(len(cae.FEATURE_COLUMNS))]
+    assert payload["stds"] == [i + 1.0 for i in range(len(cae.FEATURE_COLUMNS))]
 
 
 def test_cluster_tracks_groups_nearby_points():
