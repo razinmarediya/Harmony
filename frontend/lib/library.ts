@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import type { LibraryTrack, Playlist } from "./types";
 
 const STORAGE_KEY = "harmony.library.v1";
@@ -8,11 +8,10 @@ const DEFAULT_PLAYLIST: Playlist = { name: "My Library", tracks: [] };
 
 // Every read/write is wrapped in try/catch -- localStorage can throw in
 // private browsing, when disabled by the user, or on quota errors, and
-// none of that should crash the page. On any failure this just falls
-// back to an empty in-memory playlist for the session.
+// none of that should crash the page. On any failure this falls back to
+// an in-memory-only playlist for the session.
 
-function readPlaylist(): Playlist {
-  if (typeof window === "undefined") return DEFAULT_PLAYLIST;
+function readFromStorage(): Playlist {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_PLAYLIST;
@@ -24,60 +23,76 @@ function readPlaylist(): Playlist {
   }
 }
 
-function writePlaylist(playlist: Playlist): void {
+function writeToStorage(playlist: Playlist): void {
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(playlist));
   } catch {
-    // Storage unavailable or full -- the in-memory React state set by the
-    // caller still reflects the change for the rest of this session.
+    // Storage unavailable or full -- `cache` below still reflects the
+    // change for every mounted component for the rest of this session.
   }
 }
 
-/**
- * Reactive access to the single on-device playlist. Reads once on mount
- * (client-only -- localStorage doesn't exist during SSR), then every
- * mutation updates both localStorage and this hook's local state so
- * callers re-render immediately without a storage-event listener.
- */
-export function useLibrary() {
-  const [playlist, setPlaylist] = useState<Playlist>(DEFAULT_PLAYLIST);
-  const [loaded, setLoaded] = useState(false);
+// A single module-level cache shared by every component, rather than each
+// useLibrary() call holding its own independent useState copy. That was
+// the bug: with N components each holding their own snapshot (one per
+// rendered track row, easily a dozen on a single results list), adding a
+// track in one row wrote a correct new playlist to localStorage, but every
+// *other* already-mounted row still held its pre-add snapshot -- clicking
+// Add in one of those next would overwrite storage with its stale
+// snapshot, silently dropping the earlier addition. useSyncExternalStore
+// (React's primitive for exactly this class of problem) fixes it: every
+// component reads the same `cache` and every write notifies every
+// subscriber, so there's only ever one in-memory copy to go stale.
+let cache: Playlist = DEFAULT_PLAYLIST;
+let cacheLoaded = false;
+const listeners = new Set<() => void>();
 
-  useEffect(() => {
-    // localStorage doesn't exist during SSR, so the initial render always
-    // shows DEFAULT_PLAYLIST; reading the real value must happen after
-    // mount, in an effect, or the client's first render would diverge
-    // from the server-rendered HTML and React would flag a hydration
-    // mismatch. This is the one deliberate exception to "don't setState
-    // synchronously in an effect".
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setPlaylist(readPlaylist());
-    setLoaded(true);
-  }, []);
+function getSnapshot(): Playlist {
+  if (!cacheLoaded) {
+    cache = readFromStorage();
+    cacheLoaded = true;
+  }
+  return cache;
+}
+
+// SSR has no localStorage, so the server (and the client's very first,
+// pre-hydration render) must render this fixed default -- useSyncExternalStore
+// handles reconciling that with the real client value after mount itself,
+// no manual effect/eslint-disable needed for the hydration transition.
+function getServerSnapshot(): Playlist {
+  return DEFAULT_PLAYLIST;
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function update(updater: (prev: Playlist) => Playlist): void {
+  cache = updater(cache);
+  writeToStorage(cache);
+  for (const listener of listeners) listener();
+}
+
+export function useLibrary() {
+  const playlist = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+  // True once a real client read has happened (getSnapshot flips
+  // cacheLoaded on its first call) rather than a separate mount effect.
+  const loaded = cacheLoaded;
 
   const addTrack = useCallback((track: LibraryTrack) => {
-    setPlaylist((prev) => {
+    update((prev) => {
       if (prev.tracks.some((t) => t.track_id === track.track_id)) return prev;
-      const next = { ...prev, tracks: [...prev.tracks, track] };
-      writePlaylist(next);
-      return next;
+      return { ...prev, tracks: [...prev.tracks, track] };
     });
   }, []);
 
   const removeTrack = useCallback((trackId: string) => {
-    setPlaylist((prev) => {
-      const next = { ...prev, tracks: prev.tracks.filter((t) => t.track_id !== trackId) };
-      writePlaylist(next);
-      return next;
-    });
+    update((prev) => ({ ...prev, tracks: prev.tracks.filter((t) => t.track_id !== trackId) }));
   }, []);
 
   const rename = useCallback((name: string) => {
-    setPlaylist((prev) => {
-      const next = { ...prev, name: name.trim() || DEFAULT_PLAYLIST.name };
-      writePlaylist(next);
-      return next;
-    });
+    update((prev) => ({ ...prev, name: name.trim() || DEFAULT_PLAYLIST.name }));
   }, []);
 
   const isSaved = useCallback((trackId: string) => playlist.tracks.some((t) => t.track_id === trackId), [playlist]);

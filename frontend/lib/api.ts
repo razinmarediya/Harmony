@@ -1,4 +1,11 @@
-import { ApiError, type MoodResponse, type RecommendResponse, type SearchResponse, type SimilarResponse } from "./types";
+import {
+  ApiError,
+  type MoodResponse,
+  type RecommendResponse,
+  type SearchResponse,
+  type SearchResult,
+  type SimilarResponse,
+} from "./types";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8080";
 
@@ -33,6 +40,11 @@ export function fetchSimilar(
   return fetch(`${API_BASE_URL}/similar?${params.toString()}`, { signal }).then((r) =>
     handle<SimilarResponse>(r)
   );
+}
+
+export function fetchTrack(trackId: string, signal?: AbortSignal): Promise<SearchResult> {
+  const params = new URLSearchParams({ track_id: trackId });
+  return fetch(`${API_BASE_URL}/track?${params.toString()}`, { signal }).then((r) => handle<SearchResult>(r));
 }
 
 export function fetchMood(name: string, k = 25, signal?: AbortSignal): Promise<MoodResponse> {

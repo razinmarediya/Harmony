@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import Link from "next/link";
 import { CoverTile } from "@/components/discover/cover-tile";
 import { StatReadout } from "@/components/search/stat-readout";
 import { cn } from "@/lib/utils";
@@ -52,7 +53,12 @@ export function TrackRowBase({
       <CoverTile trackId={trackId} size={36} />
 
       <div className="min-w-0 flex-1">
-        <p className="font-display truncate text-lg leading-snug">{trackName}</p>
+        <Link
+          href={`/track/${trackId}`}
+          className="font-display block truncate text-lg leading-snug hover:text-primary"
+        >
+          {trackName}
+        </Link>
         <p className="truncate text-muted-foreground text-sm">{artists}</p>
       </div>
 
