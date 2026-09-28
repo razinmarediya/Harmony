@@ -107,11 +107,12 @@ type ClustersFile struct {
 // a []float64 slice per track -- a single allocation instead of ~1M+ small
 // ones, and float32 halves the bytes read off disk and scanned per search.
 type Catalog struct {
-	tracks      []Track
-	vectors     []float32
-	idIndex     map[string]int
-	searchIndex []trackSearchIndex // parallel to tracks; precomputed once so /search doesn't ToLower/split per request
-	clusters    *ClustersFile      // nil until loaded; /genre-clusters degrades to 503 if absent
+	tracks        []Track
+	vectors       []float32
+	idIndex       map[string]int
+	searchIndex   []trackSearchIndex // parallel to tracks; precomputed once so /search doesn't ToLower/split per request
+	clusters      *ClustersFile      // nil until loaded; /genre-clusters degrades to 503 if absent
+	normalization *Normalization     // nil until loaded; /mood degrades to 503 if absent
 }
 
 // trackSearchIndex holds the lowercase-normalized strings /search matches
@@ -196,6 +197,57 @@ func loadClusters(path string) (*ClustersFile, error) {
 	return &clusters, nil
 }
 
+// Normalization is the pipeline's per-feature z-score means/stds
+// (pipeline/clean_and_export.py's export_normalization), in the same
+// FEATURE_COLUMNS order the exported vectors use. Lets /mood convert a raw
+// target feature profile into this catalog's normalized space the same way
+// the pipeline normalizes every track, rather than guessing at stats here.
+type Normalization struct {
+	Features []string  `json:"features"`
+	Means    []float64 `json:"means"`
+	Stds     []float64 `json:"stds"`
+}
+
+func loadNormalization(path string) (*Normalization, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("opening normalization file: %w", err)
+	}
+	defer f.Close()
+
+	var n Normalization
+	if err := json.NewDecoder(f).Decode(&n); err != nil {
+		return nil, fmt.Errorf("decoding normalization file: %w", err)
+	}
+	return &n, nil
+}
+
+// normalizeProfile converts a raw feature profile (keyed by feature name,
+// e.g. "energy") into a z-scored, unit-normalized vector in n.Features
+// order -- the same transform the pipeline applies to every track, so the
+// result is directly comparable via dotProduct against catalog vectors.
+func (n *Normalization) normalizeProfile(profile map[string]float64) []float32 {
+	vec := make([]float32, len(n.Features))
+	var normSq float64
+	for i, feature := range n.Features {
+		std := n.Stds[i]
+		if std == 0 {
+			std = 1
+		}
+		z := (profile[feature] - n.Means[i]) / std
+		vec[i] = float32(z)
+		normSq += z * z
+	}
+	if normSq == 0 {
+		return vec
+	}
+	norm := float32(math.Sqrt(normSq))
+	for i := range vec {
+		vec[i] /= norm
+	}
+	return vec
+}
+
 // dotProduct is the similarity metric. Vectors are pre-unit-normalized at
 // export time (pipeline's unit_normalize), so the dot product of two of
 // them already equals their cosine similarity -- no norms, no sqrt, no
@@ -241,12 +293,20 @@ func pushBounded(h *scoredHeap, s scored, k int) {
 	}
 }
 
-// nearestNeighbors runs the similarity search in parallel across
+// nearestNeighbors is the /similar case of topKByVector: the target is an
+// existing track's own vector, and that track excludes itself.
+func (c *Catalog) nearestNeighbors(targetIdx, k int) []Match {
+	return c.topKByVector(c.vectorAt(targetIdx), k, map[int]bool{targetIdx: true})
+}
+
+// topKByVector runs the similarity search in parallel across
 // runtime.NumCPU() goroutines, each scanning a contiguous slice of the
 // catalog into its own bounded top-k heap, then merges the per-worker
-// results into a single ranked top-k.
-func (c *Catalog) nearestNeighbors(targetIdx, k int) []Match {
-	target := c.vectorAt(targetIdx)
+// results into a single ranked top-k. target need not be an existing
+// track's own vector -- /recommend passes an averaged, re-normalized
+// vector, and /mood passes a converted raw feature profile. exclude may
+// be nil (no exclusions, as /mood has none).
+func (c *Catalog) topKByVector(target []float32, k int, exclude map[int]bool) []Match {
 	numWorkers := runtime.NumCPU()
 	n := len(c.tracks)
 	chunkSize := (n + numWorkers - 1) / numWorkers
@@ -269,7 +329,7 @@ func (c *Catalog) nearestNeighbors(targetIdx, k int) []Match {
 			defer wg.Done()
 			h := make(scoredHeap, 0, k)
 			for i := start; i < end; i++ {
-				if i == targetIdx {
+				if exclude[i] {
 					continue
 				}
 				pushBounded(&h, scored{i, dotProduct(target, c.vectorAt(i))}, k)
@@ -308,6 +368,35 @@ func (c *Catalog) nearestNeighbors(targetIdx, k int) []Match {
 		}
 	}
 	return out
+}
+
+// averageUnitVectors averages already-unit-length vectors and re-normalizes
+// the result to unit length -- the average of several unit vectors isn't
+// itself unit length in general. Used by /recommend to turn several seed
+// tracks into one target vector for topKByVector.
+func averageUnitVectors(vectors [][]float32) []float32 {
+	avg := make([]float32, vectorDim)
+	for _, v := range vectors {
+		for i, val := range v {
+			avg[i] += val
+		}
+	}
+	n := float32(len(vectors))
+	for i := range avg {
+		avg[i] /= n
+	}
+	var normSq float32
+	for _, val := range avg {
+		normSq += val * val
+	}
+	if normSq == 0 {
+		return avg
+	}
+	norm := float32(math.Sqrt(float64(normSq)))
+	for i := range avg {
+		avg[i] /= norm
+	}
+	return avg
 }
 
 // search does a case-insensitive substring match against track name, and a
@@ -406,6 +495,67 @@ func (c *Catalog) similarHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// RecommendRequest is the POST /recommend body.
+type RecommendRequest struct {
+	TrackIDs []string `json:"track_ids"`
+	K        int      `json:"k"`
+}
+
+const maxRecommendTrackIDs = 200
+
+// recommendHandler averages the given tracks' unit vectors, re-normalizes
+// the average to unit length, and runs the same top-k search /similar
+// uses against that synthetic target -- "more of what this playlist
+// already is" rather than "more like this one track".
+func (c *Catalog) recommendHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req RecommendRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		return
+	}
+	if len(req.TrackIDs) == 0 {
+		http.Error(w, "track_ids must not be empty", http.StatusBadRequest)
+		return
+	}
+	if len(req.TrackIDs) > maxRecommendTrackIDs {
+		req.TrackIDs = req.TrackIDs[:maxRecommendTrackIDs]
+	}
+
+	k := req.K
+	if k <= 0 {
+		k = 10
+	}
+	if k > maxSimilarK {
+		k = maxSimilarK
+	}
+
+	exclude := make(map[int]bool, len(req.TrackIDs))
+	vectors := make([][]float32, 0, len(req.TrackIDs))
+	for _, id := range req.TrackIDs {
+		idx, ok := c.idIndex[id]
+		if !ok {
+			http.Error(w, fmt.Sprintf("track_id not found: %s", id), http.StatusNotFound)
+			return
+		}
+		exclude[idx] = true
+		vectors = append(vectors, c.vectorAt(idx))
+	}
+
+	target := averageUnitVectors(vectors)
+	matches := c.topKByVector(target, k, exclude)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"track_ids": req.TrackIDs,
+		"results":   matches,
+	})
+}
+
 const maxSearchLimit = 100
 
 func (c *Catalog) searchHandler(w http.ResponseWriter, r *http.Request) {
@@ -465,13 +615,97 @@ func (c *Catalog) genreClustersHandler(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "cluster not found for track", http.StatusInternalServerError)
 }
 
+// moodProfiles maps a mood/season name to a target RAW feature profile
+// (same units as the source data: 0-1 scales except loudness in dB and
+// tempo in BPM) -- converted to this catalog's normalized+unit space at
+// request time via Catalog.normalization. Values were picked by hand and
+// checked against real /mood results (top matches' own average features)
+// before being considered final -- see the pipeline/README notes on this
+// endpoint for the sanity-check output.
+var moodProfiles = map[string]map[string]float64{
+	"chill": {
+		"danceability": 0.50, "energy": 0.30, "loudness": -13.0, "speechiness": 0.04,
+		"acousticness": 0.55, "instrumentalness": 0.15, "liveness": 0.10, "valence": 0.40, "tempo": 95,
+	},
+	"energetic": {
+		"danceability": 0.70, "energy": 0.85, "loudness": -5.0, "speechiness": 0.07,
+		"acousticness": 0.08, "instrumentalness": 0.03, "liveness": 0.20, "valence": 0.65, "tempo": 130,
+	},
+	"focus": {
+		"danceability": 0.35, "energy": 0.30, "loudness": -16.0, "speechiness": 0.03,
+		"acousticness": 0.35, "instrumentalness": 0.80, "liveness": 0.08, "valence": 0.30, "tempo": 100,
+	},
+	"late-night": {
+		"danceability": 0.45, "energy": 0.20, "loudness": -12.0, "speechiness": 0.05,
+		"acousticness": 0.45, "instrumentalness": 0.30, "liveness": 0.10, "valence": 0.25, "tempo": 85,
+	},
+	"spring": {
+		"danceability": 0.60, "energy": 0.55, "loudness": -8.0, "speechiness": 0.05,
+		"acousticness": 0.30, "instrumentalness": 0.08, "liveness": 0.15, "valence": 0.65, "tempo": 112,
+	},
+	"summer": {
+		"danceability": 0.72, "energy": 0.75, "loudness": -5.5, "speechiness": 0.07,
+		"acousticness": 0.12, "instrumentalness": 0.04, "liveness": 0.20, "valence": 0.75, "tempo": 120,
+	},
+	"autumn": {
+		"danceability": 0.45, "energy": 0.40, "loudness": -10.0, "speechiness": 0.04,
+		"acousticness": 0.45, "instrumentalness": 0.15, "liveness": 0.12, "valence": 0.40, "tempo": 95,
+	},
+	"winter": {
+		"danceability": 0.35, "energy": 0.25, "loudness": -13.0, "speechiness": 0.03,
+		"acousticness": 0.55, "instrumentalness": 0.25, "liveness": 0.10, "valence": 0.30, "tempo": 80,
+	},
+}
+
+const (
+	defaultMoodK = 25
+	maxMoodK     = 100
+)
+
+func (c *Catalog) moodHandler(w http.ResponseWriter, r *http.Request) {
+	name := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("name")))
+	if name == "" {
+		http.Error(w, "missing name query param", http.StatusBadRequest)
+		return
+	}
+	profile, ok := moodProfiles[name]
+	if !ok {
+		http.Error(w, "unknown mood/season name", http.StatusNotFound)
+		return
+	}
+	if c.normalization == nil {
+		http.Error(w, "mood search unavailable -- run the pipeline to generate normalization.json", http.StatusServiceUnavailable)
+		return
+	}
+
+	k := defaultMoodK
+	if kStr := r.URL.Query().Get("k"); kStr != "" {
+		if parsed, err := strconv.Atoi(kStr); err == nil && parsed > 0 {
+			k = parsed
+		}
+	}
+	if k > maxMoodK {
+		k = maxMoodK
+	}
+
+	target := c.normalization.normalizeProfile(profile)
+	matches := c.topKByVector(target, k, nil)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"name":    name,
+		"results": matches,
+	})
+}
+
 // withCORS allows the Next.js frontend (a different origin in dev and
-// prod) to call this API directly. GET-only, no credentials, so a
-// wildcard origin is safe here.
+// prod) to call this API directly. No credentials, so a wildcard origin
+// is safe here. POST is only actually used by /recommend; the other
+// handlers are GET-only regardless of what this header advertises.
 func withCORS(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -525,9 +759,22 @@ func main() {
 		log.Printf("loaded %d genre clusters", len(clusters.Clusters))
 	}
 
+	normalizationPath := os.Getenv("NORMALIZATION_PATH")
+	if normalizationPath == "" {
+		normalizationPath = "data/normalization.json"
+	}
+	if norm, err := loadNormalization(normalizationPath); err != nil {
+		log.Printf("warning: normalization stats unavailable (%v) -- /mood will return 503 until you regenerate %s", err, normalizationPath)
+	} else {
+		catalog.normalization = norm
+		log.Printf("loaded normalization stats for %d features", len(norm.Features))
+	}
+
 	http.HandleFunc("/similar", withCORS(catalog.similarHandler))
 	http.HandleFunc("/search", withCORS(catalog.searchHandler))
 	http.HandleFunc("/genre-clusters", withCORS(catalog.genreClustersHandler))
+	http.HandleFunc("/recommend", withCORS(catalog.recommendHandler))
+	http.HandleFunc("/mood", withCORS(catalog.moodHandler))
 	http.HandleFunc("/health", withCORS(healthHandler))
 
 	log.Printf("listening on :%s", port)
