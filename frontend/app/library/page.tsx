@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { LibraryRow } from "@/components/library/library-row";
+import { RecommendedTracks } from "@/components/library/recommended-tracks";
 import { useLibrary } from "@/lib/library";
 
 export default function LibraryPage() {
@@ -55,6 +56,8 @@ export default function LibraryPage() {
       {playlist.tracks.map((track, index) => (
         <LibraryRow key={track.track_id} rank={index + 1} track={track} onRemove={removeTrack} />
       ))}
+
+      {loaded && <RecommendedTracks trackIds={playlist.tracks.map((t) => t.track_id)} />}
     </div>
   );
 }

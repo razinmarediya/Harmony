@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 const NAV_ITEMS = [
   { href: "/", label: "Discover" },
   { href: "/library", label: "My Library" },
+  { href: "/moods", label: "Moods" },
 ] as const;
 
 function isActive(pathname: string, href: string) {

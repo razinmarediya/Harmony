@@ -35,6 +35,16 @@ export interface SimilarResponse {
   catalog_size: number;
 }
 
+export interface MoodResponse {
+  name: string;
+  results: Match[];
+}
+
+export interface RecommendResponse {
+  track_ids: string[];
+  results: Match[];
+}
+
 // The persisted shape in My Library -- everything a row needs to render
 // without refetching. No `genre`: the current catalog has no genre data
 // (every track reads "Unknown"), so it's not worth persisting.

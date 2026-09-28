@@ -1,4 +1,4 @@
-import { ApiError, type SearchResponse, type SimilarResponse } from "./types";
+import { ApiError, type MoodResponse, type RecommendResponse, type SearchResponse, type SimilarResponse } from "./types";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8080";
 
@@ -33,4 +33,18 @@ export function fetchSimilar(
   return fetch(`${API_BASE_URL}/similar?${params.toString()}`, { signal }).then((r) =>
     handle<SimilarResponse>(r)
   );
+}
+
+export function fetchMood(name: string, k = 25, signal?: AbortSignal): Promise<MoodResponse> {
+  const params = new URLSearchParams({ name, k: String(k) });
+  return fetch(`${API_BASE_URL}/mood?${params.toString()}`, { signal }).then((r) => handle<MoodResponse>(r));
+}
+
+export function recommend(trackIds: string[], k = 10, signal?: AbortSignal): Promise<RecommendResponse> {
+  return fetch(`${API_BASE_URL}/recommend`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ track_ids: trackIds, k }),
+    signal,
+  }).then((r) => handle<RecommendResponse>(r));
 }

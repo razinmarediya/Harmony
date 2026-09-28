@@ -36,7 +36,7 @@ export function TrackRowBase({
   return (
     <div
       className={cn(
-        "group flex items-center gap-4 border-transparent border-b py-4",
+        "group flex items-center gap-4 border-border border-b py-4",
         "transition-[transform,border-color] duration-150 hover:translate-x-px hover:border-b-primary",
       )}
     >
