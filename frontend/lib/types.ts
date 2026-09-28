@@ -3,6 +3,10 @@ export interface SearchResult {
   track_name: string;
   artists: string;
   genre: string;
+  tempo_bpm: number;
+  energy: number;
+  danceability: number;
+  valence: number;
 }
 
 export interface SearchResponse {
@@ -29,6 +33,24 @@ export interface SimilarResponse {
   results: Match[];
   search_ms: number;
   catalog_size: number;
+}
+
+// The persisted shape in My Library -- everything a row needs to render
+// without refetching. No `genre`: the current catalog has no genre data
+// (every track reads "Unknown"), so it's not worth persisting.
+export interface LibraryTrack {
+  track_id: string;
+  track_name: string;
+  artists: string;
+  tempo_bpm: number;
+  energy: number;
+  danceability: number;
+  valence: number;
+}
+
+export interface Playlist {
+  name: string;
+  tracks: LibraryTrack[];
 }
 
 export class ApiError extends Error {

@@ -1,8 +1,10 @@
-import { Badge } from "@/components/ui/badge";
+"use client";
+
 import { ScoreBar } from "@/components/search/score-bar";
-import { StatReadout } from "@/components/search/stat-readout";
+import { TrackRowBase } from "@/components/track-row-base";
+import { Button } from "@/components/ui/button";
+import { useLibrary } from "@/lib/library";
 import type { Match } from "@/lib/types";
-import { cn } from "@/lib/utils";
 
 interface TrackRowProps {
   rank: number;
@@ -11,35 +13,40 @@ interface TrackRowProps {
 
 export function TrackRow({ rank, match }: TrackRowProps) {
   const isTopMatch = rank === 1;
+  const { addTrack, isSaved, loaded } = useLibrary();
+  const saved = isSaved(match.track_id);
+
+  function handleAdd() {
+    addTrack({
+      track_id: match.track_id,
+      track_name: match.track_name,
+      artists: match.artists,
+      tempo_bpm: match.tempo_bpm,
+      energy: match.energy,
+      danceability: match.danceability,
+      valence: match.valence,
+    });
+  }
 
   return (
-    <div className="flex items-center gap-4 py-4">
-      <span
-        className={cn(
-          "font-data w-6 text-lg tabular-nums",
-          isTopMatch ? "text-primary" : "text-muted-foreground"
-        )}
-      >
-        {String(rank).padStart(2, "0")}
-      </span>
-
-      <div className="min-w-0 flex-1">
-        <p className="font-display truncate text-lg leading-snug">{match.track_name}</p>
-        <div className="mt-0.5 flex items-center gap-2">
-          <p className="truncate text-sm text-muted-foreground">{match.artists}</p>
-          <Badge variant="secondary" className="shrink-0">
-            {match.genre}
-          </Badge>
-        </div>
-      </div>
-
-      <div className="hidden shrink-0 items-center gap-5 sm:flex">
-        <StatReadout label="BPM" value={Math.round(match.tempo_bpm).toString()} />
-        <StatReadout label="NRG" value={`${match.energy}%`} />
-        <StatReadout label="Mood" value={`${match.valence}%`} accentClassName="text-mood" />
-      </div>
-
-      <ScoreBar score={match.score} emphasized={isTopMatch} />
-    </div>
+    <TrackRowBase
+      trackId={match.track_id}
+      trackName={match.track_name}
+      artists={match.artists}
+      tempoBpm={match.tempo_bpm}
+      energy={match.energy}
+      danceability={match.danceability}
+      valence={match.valence}
+      index={String(rank).padStart(2, "0")}
+      indexAccent={isTopMatch}
+      trailing={
+        <>
+          <ScoreBar score={match.score} emphasized={isTopMatch} />
+          <Button variant="ghost" size="sm" onClick={handleAdd} disabled={!loaded || saved} className="shrink-0">
+            {saved ? "Added" : "Add"}
+          </Button>
+        </>
+      }
+    />
   );
 }

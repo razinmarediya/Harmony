@@ -61,8 +61,8 @@ export function TrackSearch({ onSelect, disabled }: TrackSearchProps) {
         value={query}
         onValueChange={setQuery}
         disabled={disabled}
-        placeholder="Search for a song you like..."
-        className="font-display h-auto w-full border-0 border-b-2 border-border bg-transparent px-0 py-4 text-4xl leading-tight text-foreground placeholder:text-muted-foreground/50 outline-none focus:border-primary md:text-6xl"
+        placeholder="Search for a song..."
+        className="font-display h-auto w-full border-0 border-border border-b-2 bg-transparent px-0 py-4 text-4xl leading-tight text-foreground outline-none placeholder:text-muted-foreground/50 focus:border-primary md:text-6xl"
         // cmdk sets an inline caret-color style on the client once it
         // attaches its internal selection logic, which the server render
         // can't know about -- a real but harmless hydration mismatch on
@@ -71,7 +71,7 @@ export function TrackSearch({ onSelect, disabled }: TrackSearchProps) {
       />
 
       {showDropdown && (
-        <CommandPrimitive.List className="absolute inset-x-0 top-full z-10 mt-2 max-h-80 overflow-y-auto rounded-md border border-border bg-card shadow-lg">
+        <CommandPrimitive.List className="absolute inset-x-0 top-full z-10 mt-2 max-h-80 overflow-y-auto border border-border bg-popover">
           {isLoading && (
             <div className="font-data px-4 py-3 text-sm text-muted-foreground">Searching...</div>
           )}
@@ -83,25 +83,23 @@ export function TrackSearch({ onSelect, disabled }: TrackSearchProps) {
               No tracks found.
             </CommandPrimitive.Empty>
           )}
-          {!isLoading && results.map((result) => (
-            <CommandPrimitive.Item
-              key={result.track_id}
-              value={result.track_id}
-              onSelect={() => handleSelect(result)}
-              className={cn(
-                "flex cursor-pointer items-center justify-between gap-3 px-4 py-3",
-                "data-[selected=true]:bg-accent"
-              )}
-            >
-              <div className="min-w-0">
-                <p className="truncate text-sm">{result.track_name}</p>
-                <p className="truncate text-xs text-muted-foreground">{result.artists}</p>
-              </div>
-              <span className="font-data shrink-0 text-[10px] tracking-widest text-muted-foreground uppercase">
-                {result.genre}
-              </span>
-            </CommandPrimitive.Item>
-          ))}
+          {!isLoading &&
+            results.map((result) => (
+              <CommandPrimitive.Item
+                key={result.track_id}
+                value={result.track_id}
+                onSelect={() => handleSelect(result)}
+                className={cn(
+                  "flex cursor-pointer items-center gap-3 border-border border-b px-4 py-3 last:border-b-0",
+                  "data-[selected=true]:bg-accent",
+                )}
+              >
+                <div className="min-w-0">
+                  <p className="truncate text-sm">{result.track_name}</p>
+                  <p className="truncate text-muted-foreground text-xs">{result.artists}</p>
+                </div>
+              </CommandPrimitive.Item>
+            ))}
         </CommandPrimitive.List>
       )}
     </CommandPrimitive>

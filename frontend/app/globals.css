@@ -2,43 +2,53 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
-@custom-variant dark (&:is(.dark *));
-
 :root {
-  /* "Record store at dusk" -- warm ink/cream palette, deliberately not
-     zinc/neutral/purple. Dark-only theme: no light-mode variant. */
-  --background: oklch(0.16 0.014 40);
-  --foreground: oklch(0.94 0.02 80);
+  /* "Record shop liner notes" -- paper/ink/vermilion. Light theme only:
+     no dark-mode variant. Structure comes from hairline rules (--border),
+     not from card surfaces, so --card/--popover stay the same paper tone
+     as --background rather than a distinct "elevated" shade. */
+  --background: #f1ebdd; /* paper */
+  --foreground: #1b1712; /* ink */
 
-  --card: oklch(0.2 0.016 40);
-  --card-foreground: oklch(0.94 0.02 80);
-  --popover: oklch(0.2 0.016 40);
-  --popover-foreground: oklch(0.94 0.02 80);
+  --card: #f1ebdd;
+  --card-foreground: #1b1712;
+  --popover: #f1ebdd;
+  --popover-foreground: #1b1712;
 
-  /* rust/amber -- the one loud accent, used sparingly (rank-1 highlight,
-     the search underline focus state, primary actions). */
-  --primary: oklch(0.68 0.16 45);
-  --primary-foreground: oklch(0.16 0.014 40);
+  /* vermilion -- the one loud accent, used sparingly (active nav item,
+     the top result, primary buttons). Never used for plain body text. */
+  --primary: #d9432b;
+  --primary-foreground: #f1ebdd;
 
-  --secondary: oklch(0.26 0.018 40);
-  --secondary-foreground: oklch(0.94 0.02 80);
+  /* A slightly deeper paper tone for secondary surfaces (e.g. a
+     secondary button's fill) -- still flat, no gradient, just a shade
+     step so it reads as a surface without becoming a "card". */
+  --secondary: #e8e1d2;
+  --secondary-foreground: #1b1712;
 
-  --muted: oklch(0.24 0.016 40);
-  --muted-foreground: oklch(0.65 0.02 60);
-  --accent: oklch(0.24 0.016 40);
-  --accent-foreground: oklch(0.94 0.02 80);
+  --muted: #e8e1d2;
+  --muted-foreground: #8a8172; /* secondary text */
+  --accent: #e8e1d2;
+  --accent-foreground: #1b1712;
 
-  --destructive: oklch(0.58 0.19 25);
-  --destructive-foreground: oklch(0.96 0.01 80);
+  /* Errors reuse the one accent rather than introducing a second red --
+     "used sparingly" doesn't mean "used exactly once", and this app has
+     no other destructive/error surface worth a whole extra hue. */
+  --destructive: #d9432b;
+  --destructive-foreground: #f1ebdd;
 
-  --border: oklch(0.3 0.02 40);
-  --input: oklch(0.3 0.02 40);
-  --ring: oklch(0.68 0.16 45);
+  /* Hairline rules: ink at ~18% opacity, doing the structural work that
+     card borders/shadows would otherwise do. */
+  --border: rgba(27, 23, 18, 0.18);
+  --input: rgba(27, 23, 18, 0.18);
+  --ring: rgba(217, 66, 43, 0.45);
 
-  /* Data-viz-only token: mood/valence readouts. Never a UI action color. */
-  --mood: oklch(0.62 0.08 165);
+  /* Data-viz-only token: mood/valence readouts. Never a UI action color.
+     Reuses --muted-foreground rather than a new hue, so the palette
+     stays exactly paper/ink/vermilion/muted. */
+  --mood: #8a8172;
 
-  --radius: 0.5rem;
+  --radius: 3px; /* 2-4px range, not shadcn's default 0.5rem */
 }
 
 @theme inline {
@@ -63,10 +73,10 @@
   --color-ring: var(--ring);
   --color-mood: var(--mood);
 
-  --radius-sm: calc(var(--radius) * 0.75);
-  --radius-md: calc(var(--radius) * 0.875);
+  --radius-sm: calc(var(--radius) * 0.67);
+  --radius-md: calc(var(--radius) * 0.83);
   --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) * 1.5);
+  --radius-xl: calc(var(--radius) * 1.33);
 }
 
 /* Fonts deliberately live OUTSIDE @theme inline. Tailwind v4 resolves

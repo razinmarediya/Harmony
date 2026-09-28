@@ -1,20 +1,14 @@
 import { SearchExperience } from "@/components/search/search-experience";
-import { RadialGlow } from "@/components/atmosphere/radial-glow";
 
 export default function Home() {
   return (
-    <main className="relative mx-auto max-w-3xl px-6 py-20 sm:py-28">
-      <RadialGlow />
-
-      <header className="mb-16">
-        <h1 className="font-display text-5xl tracking-tight sm:text-6xl">Harmony</h1>
-        <p className="mt-3 max-w-md text-lg text-muted-foreground">
-          Find your next favorite track by sound, not popularity &mdash; matched on tempo,
-          energy, danceability, and mood.
-        </p>
+    <div className="max-w-3xl">
+      <header className="mb-12">
+        <p className="font-data text-muted-foreground text-xs uppercase tracking-widest">Discover</p>
+        <p className="mt-2 max-w-md text-muted-foreground">Search a song. See what sounds like it.</p>
       </header>
 
       <SearchExperience />
-    </main>
+    </div>
   );
 }

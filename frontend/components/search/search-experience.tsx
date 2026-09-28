@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { TrackSearch } from "@/components/search/track-search";
+import { TrackHeader } from "@/components/search/track-header";
 import { ResultsTracklist } from "@/components/search/results-tracklist";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -32,9 +33,14 @@ export function SearchExperience() {
     <div className="w-full">
       <TrackSearch onSelect={handleSelect} disabled={state.status === "loading"} />
 
+      {state.status !== "idle" && (
+        <div className="mt-10">
+          <TrackHeader track={state.seed} />
+        </div>
+      )}
+
       {state.status === "loading" && (
-        <div className="mt-10 space-y-4">
-          <Skeleton className="h-4 w-64" />
+        <div className="mt-8 space-y-4">
           <Skeleton className="h-16 w-full" />
           <Skeleton className="h-16 w-full" />
           <Skeleton className="h-16 w-full" />
@@ -42,7 +48,7 @@ export function SearchExperience() {
       )}
 
       {state.status === "error" && (
-        <Alert variant="destructive" className="mt-10">
+        <Alert variant="destructive" className="mt-8">
           <AlertTitle>Couldn&apos;t load similar tracks</AlertTitle>
           <AlertDescription>{state.message}</AlertDescription>
         </Alert>
@@ -50,7 +56,6 @@ export function SearchExperience() {
 
       {state.status === "ready" && (
         <ResultsTracklist
-          seedTrackName={state.data.seed_track}
           matches={state.data.results}
           searchMs={state.data.search_ms}
           catalogSize={state.data.catalog_size}

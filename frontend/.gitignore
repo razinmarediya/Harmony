@@ -37,6 +37,9 @@ yarn-error.log*
 # vercel
 .vercel
 
+# Playwright screenshots used for design self-verification -- not app assets
+/.screenshots
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts
