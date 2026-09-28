@@ -63,10 +63,14 @@ type Match struct {
 // Vector field, since search results are for picking a track_id, not
 // for similarity scoring.
 type SearchResult struct {
-	TrackID   string `json:"track_id"`
-	TrackName string `json:"track_name"`
-	Artists   string `json:"artists"`
-	Genre     string `json:"genre"`
+	TrackID      string  `json:"track_id"`
+	TrackName    string  `json:"track_name"`
+	Artists      string  `json:"artists"`
+	Genre        string  `json:"genre"`
+	TempoBPM     float64 `json:"tempo_bpm"`
+	Energy       int     `json:"energy"`
+	Danceability int     `json:"danceability"`
+	Valence      int     `json:"valence"`
 }
 
 // ClusterSampleTrack is one representative track shown for a cluster.
@@ -342,10 +346,14 @@ func (c *Catalog) search(query string, limit int) []SearchResult {
 		}
 		if nameMatch || artistMatch {
 			results = append(results, SearchResult{
-				TrackID:   t.TrackID,
-				TrackName: t.TrackName,
-				Artists:   t.Artists,
-				Genre:     t.Genre,
+				TrackID:      t.TrackID,
+				TrackName:    t.TrackName,
+				Artists:      t.Artists,
+				Genre:        t.Genre,
+				TempoBPM:     t.TempoBPM,
+				Energy:       t.Energy,
+				Danceability: t.Danceability,
+				Valence:      t.Valence,
 			})
 			if len(results) >= limit {
 				break

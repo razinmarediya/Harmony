@@ -72,7 +72,10 @@ func TestSearch_NoMatchesReturnsEmptySlice(t *testing.T) {
 func TestSearch_ResultDoesNotIncludeVector(t *testing.T) {
 	c := fixtureCatalog()
 	results := c.search("queen", 20)
-	want := SearchResult{TrackID: "1", TrackName: "Bohemian Rhapsody", Artists: "Queen", Genre: "rock"}
+	want := SearchResult{
+		TrackID: "1", TrackName: "Bohemian Rhapsody", Artists: "Queen", Genre: "rock",
+		TempoBPM: 144.0, Energy: 55, Danceability: 40, Valence: 30,
+	}
 	if results[0] != want {
 		t.Fatalf("expected %+v, got %+v", want, results[0])
 	}
@@ -149,6 +152,35 @@ func TestSearchHandler_ReturnsJSONResults(t *testing.T) {
 	}
 	if body.Count != 2 || len(body.Results) != 2 {
 		t.Fatalf("expected 2 results, got %+v", body)
+	}
+}
+
+func TestSearchHandler_IncludesRawAudioFeatures(t *testing.T) {
+	// The Discover page's header block needs a selected track's own
+	// stats, which /similar never provides (it only returns neighbors'
+	// features) -- /search must carry them directly.
+	c := fixtureCatalog()
+	req := httptest.NewRequest(http.MethodGet, "/search?q=bohemian", nil)
+	rec := httptest.NewRecorder()
+
+	c.searchHandler(rec, req)
+
+	var body struct {
+		Results []SearchResult `json:"results"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatalf("decoding response: %v", err)
+	}
+	if len(body.Results) != 1 {
+		t.Fatalf("expected 1 result, got %+v", body.Results)
+	}
+	got := body.Results[0]
+	want := SearchResult{
+		TrackID: "1", TrackName: "Bohemian Rhapsody", Artists: "Queen", Genre: "rock",
+		TempoBPM: 144.0, Energy: 55, Danceability: 40, Valence: 30,
+	}
+	if got != want {
+		t.Fatalf("expected %+v, got %+v", want, got)
 	}
 }
 
