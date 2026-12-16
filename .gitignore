@@ -34,3 +34,6 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Packaged data archive (scripts/package-data.sh)
+/dist/

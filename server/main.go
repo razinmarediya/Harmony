@@ -9,7 +9,6 @@ package main
 import (
 	"container/heap"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -105,92 +104,26 @@ type ClustersFile struct {
 	Clusters []ClusterSummary `json:"clusters"`
 }
 
-// Catalog holds the full track list plus an id -> index lookup, built once
-// at startup and read-only afterward (safe to share across goroutines).
-// vectors is one flat []float32 (length len(tracks)*vectorDim) rather than
-// a []float64 slice per track -- a single allocation instead of ~1M+ small
-// ones, and float32 halves the bytes read off disk and scanned per search.
+// Catalog holds the track metadata (a compact trackStore, see
+// catalog_store.go) and the flat vector array, built once at startup and
+// read-only afterward, so it is safe to share across goroutines. vectors is
+// one flat []float32 (length n*vectorDim) rather than a slice per track:
+// a single allocation, and float32 halves the bytes scanned per search.
 type Catalog struct {
-	tracks        []Track
+	store         *trackStore
 	vectors       []float32
-	idIndex       map[string]int
-	searchIndex   []trackSearchIndex // parallel to tracks; precomputed once so /search doesn't ToLower/split per request
-	clusters      *ClustersFile      // nil until loaded; /genre-clusters degrades to 503 if absent
-	normalization *Normalization     // nil until loaded; /mood degrades to 503 if absent
+	clusters      *ClustersFile  // nil until loaded; /genre-clusters degrades to 503 if absent
+	normalization *Normalization // nil until loaded; /mood degrades to 503 if absent
 }
 
-// trackSearchIndex holds the lowercase-normalized strings /search matches
-// against, computed once at load time instead of on every request.
-type trackSearchIndex struct {
-	// lowerAll is the lowercase track name and artists joined into one
-	// string. A query that isn't a substring of it can't match the name or
-	// any artist, so one strings.Contains rejects almost every track
-	// before the per-field checks below ever run.
-	lowerAll     string
-	lowerName    string
-	lowerArtists []string // Artists already split on ';' and lowercased
-}
-
-func buildSearchIndex(tracks []Track) []trackSearchIndex {
-	idx := make([]trackSearchIndex, len(tracks))
-	for i, t := range tracks {
-		idx[i].lowerName = strings.ToLower(t.TrackName)
-		parts := strings.Split(t.Artists, ";")
-		lowerParts := make([]string, len(parts))
-		for j, p := range parts {
-			lowerParts[j] = strings.ToLower(p)
-		}
-		idx[i].lowerArtists = lowerParts
-		idx[i].lowerAll = idx[i].lowerName + "\x00" + strings.Join(lowerParts, "\x00")
-	}
-	return idx
-}
+func (c *Catalog) len() int                     { return c.store.len() }
+func (c *Catalog) track(i int) Track            { return c.store.track(i) }
+func (c *Catalog) lookup(id string) (int, bool) { return c.store.lookup(id) }
 
 // vectorAt returns track idx's feature vector as a sub-slice of the flat
 // vectors array -- no per-call allocation.
 func (c *Catalog) vectorAt(idx int) []float32 {
 	return c.vectors[idx*vectorDim : (idx+1)*vectorDim]
-}
-
-func loadCatalog(path string) (*Catalog, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("opening feature file: %w", err)
-	}
-	defer f.Close()
-
-	var tracks []Track
-	if err := json.NewDecoder(f).Decode(&tracks); err != nil {
-		return nil, fmt.Errorf("decoding feature file: %w", err)
-	}
-
-	idIndex := make(map[string]int, len(tracks))
-	for i, t := range tracks {
-		idIndex[t.TrackID] = i
-	}
-	return &Catalog{tracks: tracks, idIndex: idIndex, searchIndex: buildSearchIndex(tracks)}, nil
-}
-
-// loadVectors reads the flat binary float32 vector file produced by
-// pipeline/clean_and_export.py's export_vectors_binary -- numTracks*vectorDim
-// float32s, little-endian, no header. The file's length is validated against
-// numTracks (from the already-loaded metadata JSON) rather than trusting a
-// separate header.
-func loadVectors(path string, numTracks int) ([]float32, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("opening vectors file: %w", err)
-	}
-	wantBytes := numTracks * vectorDim * 4
-	if len(data) != wantBytes {
-		return nil, fmt.Errorf("vectors file is %d bytes, expected %d (%d tracks * %d dims * 4 bytes) -- does it match the loaded features file?",
-			len(data), wantBytes, numTracks, vectorDim)
-	}
-	vectors := make([]float32, numTracks*vectorDim)
-	for i := range vectors {
-		vectors[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4 : i*4+4]))
-	}
-	return vectors, nil
 }
 
 func loadClusters(path string) (*ClustersFile, error) {
@@ -319,7 +252,7 @@ func (c *Catalog) nearestNeighbors(targetIdx, k int) []Match {
 // be nil (no exclusions, as /mood has none).
 func (c *Catalog) topKByVector(target []float32, k int, exclude map[int]bool) []Match {
 	numWorkers := runtime.GOMAXPROCS(0)
-	n := len(c.tracks)
+	n := c.len()
 	chunkSize := (n + numWorkers - 1) / numWorkers
 
 	resultsCh := make(chan scoredHeap, numWorkers)
@@ -374,7 +307,7 @@ func (c *Catalog) topKByVector(target []float32, k int, exclude map[int]bool) []
 
 	out := make([]Match, len(merged))
 	for i, s := range merged {
-		t := c.tracks[s.idx]
+		t := c.track(s.idx)
 		out[i] = Match{
 			TrackID:      t.TrackID,
 			TrackName:    t.TrackName,
@@ -427,36 +360,32 @@ func averageUnitVectors(vectors [][]float32) []float32 {
 // "Drake" (e.g. "Nick Drake") -- that's an inherent limit of word-boundary
 // matching, not a bug in this regex.
 //
-// Matches against c.searchIndex's precomputed lowercase strings rather than
-// lowercasing/splitting Artists on every call -- at ~1.1M tracks, a rare
-// query (few early matches, so the loop can't exit early) was taking
-// several hundred ms redone per request. The regex only runs on artist
-// tokens that already passed a cheap strings.Contains pre-filter, since
-// most tokens can't possibly match and compiled-regex matching is far
-// pricier than a substring check.
+// Matches against the store's precomputed lowercase search keys (name and
+// artist tokens joined by NUL bytes) rather than lowercasing/splitting on
+// every call -- at ~1.1M tracks, a rare query (few early matches, so the
+// loop can't exit early) took several hundred ms that way. One
+// strings.Contains on the whole key rejects almost every track; only the
+// survivors are split into fields, and the regex only runs on artist tokens
+// that already contain the query as a substring.
 func (c *Catalog) search(query string, limit int) []SearchResult {
 	q := strings.ToLower(query)
 	artistRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(q) + `\b`) // q is already lowercased, matched against lowercase tokens
 	results := make([]SearchResult, 0, limit)
-	for i, t := range c.tracks {
-		idx := &c.searchIndex[i]
-		if !strings.Contains(idx.lowerAll, q) {
+	n := c.len()
+	for i := 0; i < n; i++ {
+		key := c.store.searchKey(i)
+		if !strings.Contains(key, q) {
 			continue
 		}
-		nameMatch := strings.Contains(idx.lowerName, q)
-		artistMatch := false
-		if !nameMatch {
-			for _, lowerArtist := range idx.lowerArtists {
-				if !strings.Contains(lowerArtist, q) {
-					continue // can't possibly match the word-boundary regex either
-				}
-				if artistRe.MatchString(lowerArtist) {
-					artistMatch = true
-					break
-				}
-			}
+		name, artists, _ := strings.Cut(key, "\x00")
+		match := strings.Contains(name, q)
+		for !match && artists != "" {
+			var artist string
+			artist, artists, _ = strings.Cut(artists, "\x00")
+			match = strings.Contains(artist, q) && artistRe.MatchString(artist)
 		}
-		if nameMatch || artistMatch {
+		if match {
+			t := c.track(i)
 			results = append(results, SearchResult{
 				TrackID:      t.TrackID,
 				TrackName:    t.TrackName,
@@ -497,7 +426,7 @@ func (c *Catalog) similarHandler(w http.ResponseWriter, r *http.Request) {
 		k = maxSimilarK
 	}
 
-	idx, ok := c.idIndex[trackID]
+	idx, ok := c.lookup(trackID)
 	if !ok {
 		http.Error(w, "track_id not found", http.StatusNotFound)
 		return
@@ -511,10 +440,10 @@ func (c *Catalog) similarHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Search-Time-Ms", fmt.Sprintf("%.2f", float64(elapsed.Microseconds())/1000))
 	json.NewEncoder(w).Encode(map[string]any{
 		"track_id":     trackID,
-		"seed_track":   c.tracks[idx].TrackName,
+		"seed_track":   c.track(idx).TrackName,
 		"results":      matches,
 		"search_ms":    float64(elapsed.Microseconds()) / 1000,
-		"catalog_size": len(c.tracks),
+		"catalog_size": c.len(),
 	})
 }
 
@@ -572,7 +501,7 @@ func (c *Catalog) recommendHandler(w http.ResponseWriter, r *http.Request) {
 	exclude := make(map[int]bool, len(req.TrackIDs))
 	vectors := make([][]float32, 0, len(req.TrackIDs))
 	for _, id := range req.TrackIDs {
-		idx, ok := c.idIndex[id]
+		idx, ok := c.lookup(id)
 		if !ok {
 			http.Error(w, fmt.Sprintf("track_id not found: %s", id), http.StatusNotFound)
 			return
@@ -642,12 +571,12 @@ func (c *Catalog) trackHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing track_id query param", http.StatusBadRequest)
 		return
 	}
-	idx, ok := c.idIndex[trackID]
+	idx, ok := c.lookup(trackID)
 	if !ok {
 		http.Error(w, "track_id not found", http.StatusNotFound)
 		return
 	}
-	t := c.tracks[idx]
+	t := c.track(idx)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(SearchResult{
@@ -675,13 +604,13 @@ func (c *Catalog) genreClustersHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	idx, ok := c.idIndex[trackID]
+	idx, ok := c.lookup(trackID)
 	if !ok {
 		http.Error(w, "track_id not found", http.StatusNotFound)
 		return
 	}
 
-	clusterID := c.tracks[idx].ClusterID
+	clusterID := c.track(idx).ClusterID
 	for _, cl := range c.clusters.Clusters {
 		if cl.ClusterID == clusterID {
 			w.Header().Set("Content-Type", "application/json")
@@ -775,81 +704,16 @@ func (c *Catalog) moodHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// withCORS allows the Next.js frontend (a different origin in dev and
-// prod) to call this API directly. No credentials, so a wildcard origin
-// is safe here. POST is only actually used by /recommend; the other
-// handlers are GET-only regardless of what this header advertises.
-func withCORS(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next(w, r)
-	}
-}
-
-func healthHandler(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte("ok"))
-}
-
 func main() {
-	dataPath := os.Getenv("FEATURES_PATH")
-	if dataPath == "" {
-		dataPath = "data/features.json"
-	}
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
-
-	log.Printf("loading catalog from %s...", dataPath)
-	catalog, err := loadCatalog(dataPath)
+	cfg, err := configFromEnv()
 	if err != nil {
-		log.Fatalf("failed to load catalog: %v", err)
+		log.Fatalf("invalid configuration: %v", err)
 	}
 
-	vectorsPath := os.Getenv("VECTORS_PATH")
-	if vectorsPath == "" {
-		vectorsPath = "data/vectors.bin"
-	}
-	log.Printf("loading vectors from %s...", vectorsPath)
-	vectors, err := loadVectors(vectorsPath, len(catalog.tracks))
-	if err != nil {
-		log.Fatalf("failed to load vectors: %v", err)
-	}
-	catalog.vectors = vectors
-	log.Printf("loaded %d tracks, %d search workers (GOMAXPROCS)", len(catalog.tracks), runtime.GOMAXPROCS(0))
-
-	clustersPath := os.Getenv("CLUSTERS_PATH")
-	if clustersPath == "" {
-		clustersPath = "data/clusters.json"
-	}
-	if clusters, err := loadClusters(clustersPath); err != nil {
-		log.Printf("warning: genre clusters unavailable (%v) -- /genre-clusters will return 503 until you regenerate %s", err, clustersPath)
-	} else {
-		catalog.clusters = clusters
-		log.Printf("loaded %d genre clusters", len(clusters.Clusters))
-	}
-
-	normalizationPath := os.Getenv("NORMALIZATION_PATH")
-	if normalizationPath == "" {
-		normalizationPath = "data/normalization.json"
-	}
-	if norm, err := loadNormalization(normalizationPath); err != nil {
-		log.Printf("warning: normalization stats unavailable (%v) -- /mood will return 503 until you regenerate %s", err, normalizationPath)
-	} else {
-		catalog.normalization = norm
-		log.Printf("loaded normalization stats for %d features", len(norm.Features))
-	}
-
-	srv := &http.Server{
-		Addr:    ":" + port,
-		Handler: catalog.routes(),
+	srv := newServer(cfg)
+	httpServer := &http.Server{
+		Addr:    ":" + cfg.Port,
+		Handler: srv.handler(),
 		// Timeouts and a header cap so slow or oversized clients can't pin
 		// goroutines and memory indefinitely.
 		ReadHeaderTimeout: 5 * time.Second,
@@ -862,32 +726,48 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if srv.limiter != nil {
+		go srv.limiter.sweepLoop(ctx.Done())
+	}
+
+	// Serve right away (health checks pass, the API answers 503 while
+	// warming up) and load the catalog in the background.
 	go func() {
-		log.Printf("listening on :%s", port)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("listening on :%s", cfg.Port)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("server error: %v", err)
 		}
+	}()
+	go func() {
+		catalog, err := loadCatalogFromConfig(ctx, cfg)
+		if err != nil {
+			if ctx.Err() != nil {
+				return // shutting down
+			}
+			log.Fatalf("startup failed: %v", err)
+		}
+		srv.setCatalog(catalog)
+		log.Printf("ready")
 	}()
 
 	<-ctx.Done()
 	log.Printf("shutting down...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("graceful shutdown failed: %v", err)
 	}
 }
 
-// routes wires every endpoint onto its own mux (rather than the global
-// http.DefaultServeMux) so tests and main share the exact same routing.
+// routes wires the catalog's endpoints onto their own mux. The server wraps
+// it with CORS, rate limiting and the readiness gate (see server.go).
 func (c *Catalog) routes() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/similar", withCORS(c.similarHandler))
-	mux.HandleFunc("/search", withCORS(c.searchHandler))
-	mux.HandleFunc("/track", withCORS(c.trackHandler))
-	mux.HandleFunc("/genre-clusters", withCORS(c.genreClustersHandler))
-	mux.HandleFunc("/recommend", withCORS(c.recommendHandler))
-	mux.HandleFunc("/mood", withCORS(c.moodHandler))
-	mux.HandleFunc("/health", withCORS(healthHandler))
+	mux.HandleFunc("/similar", c.similarHandler)
+	mux.HandleFunc("/search", c.searchHandler)
+	mux.HandleFunc("/track", c.trackHandler)
+	mux.HandleFunc("/genre-clusters", c.genreClustersHandler)
+	mux.HandleFunc("/recommend", c.recommendHandler)
+	mux.HandleFunc("/mood", c.moodHandler)
 	return mux
 }

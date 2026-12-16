@@ -1,0 +1,35 @@
+# Render blueprint for the Harmony API. Setup steps: docs/DEPLOY.md.
+services:
+  - type: web
+    name: harmony-recommender
+    runtime: docker
+    plan: free
+    rootDir: server
+    dockerfilePath: ./Dockerfile
+    # /ready only returns 200 once the 1.14M-track catalog is loaded, so a
+    # new deploy doesn't take traffic while it's still warming up.
+    healthCheckPath: /ready
+    autoDeploy: true
+    envVars:
+      # Private, checksummed data download (values set in the dashboard).
+      - key: DATA_ARCHIVE_URL
+        sync: false
+      - key: DATA_ARCHIVE_SHA256
+        sync: false
+      - key: DATA_ARCHIVE_TOKEN
+        sync: false
+      # Only the deployed frontend may call the API from a browser.
+      - key: ALLOWED_ORIGINS
+        value: https://harmony-two-alpha.vercel.app
+      # Render's edge sets True-Client-IP; X-Forwarded-For is client-spoofable there.
+      - key: CLIENT_IP_HEADER
+        value: True-Client-IP
+      - key: RATE_LIMIT_RPS
+        value: "5"
+      - key: RATE_LIMIT_BURST
+        value: "20"
+      # The free plan has a fraction of one CPU; keep the scan queue short.
+      - key: MAX_CONCURRENT_SCANS
+        value: "4"
+      - key: GOMEMLIMIT
+        value: 380MiB

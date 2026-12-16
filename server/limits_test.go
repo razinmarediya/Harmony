@@ -60,8 +60,9 @@ func TestSearchHandler_QueryAtMaxLenIsAccepted(t *testing.T) {
 }
 
 func TestRoutes_WiresEveryEndpoint(t *testing.T) {
-	c := fixtureCatalog()
-	srv := httptest.NewServer(c.routes())
+	s := newServer(config{MaxScans: 8})
+	s.setCatalog(fixtureCatalog())
+	srv := httptest.NewServer(s.handler())
 	defer srv.Close()
 
 	cases := map[string]int{

@@ -32,11 +32,7 @@ func fixtureCatalog() *Catalog {
 	for _, row := range rows {
 		vectors = append(vectors, row...)
 	}
-	idIndex := make(map[string]int, len(tracks))
-	for i, t := range tracks {
-		idIndex[t.TrackID] = i
-	}
-	return &Catalog{tracks: tracks, vectors: vectors, idIndex: idIndex, searchIndex: buildSearchIndex(tracks)}
+	return newCatalog(tracks, vectors)
 }
 
 func TestSearch_MatchesByTrackNameCaseInsensitive(t *testing.T) {
@@ -85,11 +81,7 @@ func TestSearch_ResultDoesNotIncludeVector(t *testing.T) {
 
 func TestSearch_MatchesCollaboratorViaSemicolonSplitArtists(t *testing.T) {
 	tracks := []Track{{TrackID: "1", TrackName: "Under Pressure", Artists: "Freddie Mercury;David Bowie", Genre: "rock"}}
-	c := &Catalog{
-		tracks:      tracks,
-		idIndex:     map[string]int{"1": 0},
-		searchIndex: buildSearchIndex(tracks),
-	}
+	c := newCatalog(tracks, nil)
 	results := c.search("David Bowie", 20)
 	if len(results) != 1 || results[0].TrackID != "1" {
 		t.Fatalf("expected collaborator match, got %+v", results)
@@ -98,11 +90,7 @@ func TestSearch_MatchesCollaboratorViaSemicolonSplitArtists(t *testing.T) {
 
 func TestSearch_ArtistWordBoundaryRejectsPartialWordMatch(t *testing.T) {
 	tracks := []Track{{TrackID: "1", TrackName: "Some Song", Artists: "Drakeford", Genre: "pop"}}
-	c := &Catalog{
-		tracks:      tracks,
-		idIndex:     map[string]int{"1": 0},
-		searchIndex: buildSearchIndex(tracks),
-	}
+	c := newCatalog(tracks, nil)
 	results := c.search("Drake", 20)
 	if len(results) != 0 {
 		t.Fatalf("expected no match for a partial-word artist name, got %+v", results)
@@ -111,11 +99,7 @@ func TestSearch_ArtistWordBoundaryRejectsPartialWordMatch(t *testing.T) {
 
 func TestSearch_ArtistMatchIsCaseInsensitive(t *testing.T) {
 	tracks := []Track{{TrackID: "1", TrackName: "Song", Artists: "Drake", Genre: "hip-hop"}}
-	c := &Catalog{
-		tracks:      tracks,
-		idIndex:     map[string]int{"1": 0},
-		searchIndex: buildSearchIndex(tracks),
-	}
+	c := newCatalog(tracks, nil)
 	results := c.search("drake", 20)
 	if len(results) != 1 {
 		t.Fatalf("expected case-insensitive match, got %+v", results)
@@ -235,11 +219,11 @@ func TestTrackHandler_UnknownTrackIDReturns404(t *testing.T) {
 
 func TestTrackHandler_CORSHeadersPresent(t *testing.T) {
 	c := fixtureCatalog()
-	handler := withCORS(c.trackHandler)
+	handler := newCORSPolicy("").wrap(http.HandlerFunc(c.trackHandler))
 	req := httptest.NewRequest(http.MethodOptions, "/track", nil)
 	rec := httptest.NewRecorder()
 
-	handler(rec, req)
+	handler.ServeHTTP(rec, req)
 
 	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
 		t.Fatalf("expected CORS header, got %+v", rec.Header())
@@ -285,11 +269,7 @@ func TestSimilarHandler_KCappedAtMax(t *testing.T) {
 		row[0] = 1
 		vectors = append(vectors, row...)
 	}
-	idIndex := make(map[string]int, n)
-	for i, t := range tracks {
-		idIndex[t.TrackID] = i
-	}
-	c := &Catalog{tracks: tracks, vectors: vectors, idIndex: idIndex}
+	c := newCatalog(tracks, vectors)
 
 	req := httptest.NewRequest(http.MethodGet, "/similar?track_id=0&k=999999", nil)
 	rec := httptest.NewRecorder()
@@ -411,11 +391,7 @@ func TestNearestNeighbors_HeapFindsTrueTopKFromUnsortedInput(t *testing.T) {
 		row[0] = scores[i]
 		vectors = append(vectors, row...)
 	}
-	idIndex := make(map[string]int, len(tracks))
-	for i, t := range tracks {
-		idIndex[t.TrackID] = i
-	}
-	c := &Catalog{tracks: tracks, vectors: vectors, idIndex: idIndex}
+	c := newCatalog(tracks, vectors)
 
 	matches := c.nearestNeighbors(0, 3)
 
@@ -537,8 +513,7 @@ func TestRecommendHandler_AveragesAndExcludesInputs(t *testing.T) {
 		0.7, 0.7, 0, 0, 0, 0, 0, 0, 0,
 		-1, 0, 0, 0, 0, 0, 0, 0, 0,
 	}
-	idIndex := map[string]int{"seed1": 0, "seed2": 1, "neighbor": 2, "other": 3}
-	c := &Catalog{tracks: tracks, vectors: vectors, idIndex: idIndex}
+	c := newCatalog(tracks, vectors)
 
 	req := httptest.NewRequest(http.MethodPost, "/recommend", strings.NewReader(`{"track_ids": ["seed1", "seed2"], "k": 2}`))
 	rec := httptest.NewRecorder()
@@ -608,7 +583,6 @@ func TestRecommendHandler_TrackIDsCappedAtMax(t *testing.T) {
 	tracks := make([]Track, n)
 	vectors := make([]float32, 0, n*vectorDim)
 	ids := make([]string, n)
-	idIndex := make(map[string]int, n)
 	for i := 0; i < n; i++ {
 		id := strconv.Itoa(i)
 		tracks[i] = Track{TrackID: id}
@@ -616,9 +590,8 @@ func TestRecommendHandler_TrackIDsCappedAtMax(t *testing.T) {
 		row[0] = 1
 		vectors = append(vectors, row...)
 		ids[i] = id
-		idIndex[id] = i
 	}
-	c := &Catalog{tracks: tracks, vectors: vectors, idIndex: idIndex}
+	c := newCatalog(tracks, vectors)
 
 	payload, err := json.Marshal(RecommendRequest{TrackIDs: ids, K: 5})
 	if err != nil {
@@ -647,16 +620,14 @@ func TestRecommendHandler_KCappedAtMax(t *testing.T) {
 	n := maxSimilarK + 20
 	tracks := make([]Track, n)
 	vectors := make([]float32, 0, n*vectorDim)
-	idIndex := make(map[string]int, n)
 	for i := 0; i < n; i++ {
 		id := strconv.Itoa(i)
 		tracks[i] = Track{TrackID: id}
 		row := make([]float32, vectorDim)
 		row[0] = 1
 		vectors = append(vectors, row...)
-		idIndex[id] = i
 	}
-	c := &Catalog{tracks: tracks, vectors: vectors, idIndex: idIndex}
+	c := newCatalog(tracks, vectors)
 
 	req := httptest.NewRequest(http.MethodPost, "/recommend", strings.NewReader(`{"track_ids": ["0"], "k": 9999}`))
 	rec := httptest.NewRecorder()
@@ -676,11 +647,11 @@ func TestRecommendHandler_KCappedAtMax(t *testing.T) {
 
 func TestRecommendHandler_CORSHeadersPresent(t *testing.T) {
 	c := fixtureCatalog()
-	handler := withCORS(c.recommendHandler)
+	handler := newCORSPolicy("").wrap(http.HandlerFunc(c.recommendHandler))
 	req := httptest.NewRequest(http.MethodOptions, "/recommend", nil)
 	rec := httptest.NewRecorder()
 
-	handler(rec, req)
+	handler.ServeHTTP(rec, req)
 
 	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
 		t.Fatalf("expected CORS header, got %+v", rec.Header())
@@ -769,16 +740,15 @@ func TestMoodHandler_KCappedAtMax(t *testing.T) {
 	n := maxMoodK + 20
 	tracks := make([]Track, n)
 	vectors := make([]float32, 0, n*vectorDim)
-	idIndex := make(map[string]int, n)
 	for i := 0; i < n; i++ {
 		id := strconv.Itoa(i)
 		tracks[i] = Track{TrackID: id}
 		row := make([]float32, vectorDim)
 		row[0] = 1
 		vectors = append(vectors, row...)
-		idIndex[id] = i
 	}
-	c := &Catalog{tracks: tracks, vectors: vectors, idIndex: idIndex, normalization: fixtureNormalization()}
+	c := newCatalog(tracks, vectors)
+	c.normalization = fixtureNormalization()
 
 	req := httptest.NewRequest(http.MethodGet, "/mood?name=chill&k=9999", nil)
 	rec := httptest.NewRecorder()
@@ -799,11 +769,11 @@ func TestMoodHandler_KCappedAtMax(t *testing.T) {
 func TestMoodHandler_CORSHeadersPresent(t *testing.T) {
 	c := fixtureCatalog()
 	c.normalization = fixtureNormalization()
-	handler := withCORS(c.moodHandler)
+	handler := newCORSPolicy("").wrap(http.HandlerFunc(c.moodHandler))
 	req := httptest.NewRequest(http.MethodOptions, "/mood", nil)
 	rec := httptest.NewRecorder()
 
-	handler(rec, req)
+	handler.ServeHTTP(rec, req)
 
 	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
 		t.Fatalf("expected CORS header, got %+v", rec.Header())

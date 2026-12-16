@@ -28,7 +28,8 @@ Go service. A Next.js frontend puts a search box on top.
 | **Throughput** | **699 req/s at 142.6 ms p99** on the full catalog, **7×** the single-core throughput |
 | **Text search** | Worst-case `/search` cut from ~600 ms to **under 40 ms** with precomputed lowercase indexes |
 | **Storage** | Vectors stored as a flat float32 binary file, shrinking the exported data from **482 MB to 297 MB** |
-| **Hardening** | Every request parameter and body is capped, plus server timeouts and graceful shutdown |
+| **Memory** | Columnar track store: ~210 MiB live heap for the full catalog (down from 513 MiB), so it runs in a 512 MB container |
+| **Hardening** | Capped request parameters and bodies, per-client rate limiting, bounded scan concurrency, CORS allowlist, timeouts, graceful shutdown, checksummed data download |
 | **Quality** | Go unit tests (race detector), pytest against a real Postgres, lint, typecheck and build in GitHub Actions |
 
 ## Architecture
@@ -134,6 +135,11 @@ npm run dev                        # http://localhost:3000
 | `CLUSTERS_PATH` | `data/clusters.json` | server (optional: `/genre-clusters` returns 503 without it) |
 | `NORMALIZATION_PATH` | `data/normalization.json` | server (optional: `/mood` returns 503 without it) |
 | `GOMAXPROCS` | number of cores | server: number of search workers |
+| `ALLOWED_ORIGINS` | any | server: comma-separated origins allowed by CORS |
+| `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | `10` / `30` | server: per-client token bucket (`0` disables) |
+| `CLIENT_IP_HEADER` | none (socket address) | server: header holding the real client IP behind a proxy |
+| `MAX_CONCURRENT_SCANS` | `64` | server: full-catalog scans in flight before requests get 503 |
+| `DATA_ARCHIVE_URL` / `_SHA256` / `_TOKEN` | none | server: download and verify the data at startup (see [docs/DEPLOY.md](docs/DEPLOY.md)) |
 | `DATABASE_URL` | none | pipeline |
 | `NEXT_PUBLIC_API_BASE_URL` | `http://localhost:8080` | frontend |
 
@@ -165,7 +171,7 @@ To reproduce:
 
 ```bash
 cd server
-go run . &                                                    # or GOMAXPROCS=1 go run . &
+RATE_LIMIT_RPS=0 go run . &                                   # or GOMAXPROCS=1 RATE_LIMIT_RPS=0 go run . &
 go run ./cmd/loadtest -url "http://localhost:8080/similar?track_id=<ID>&k=10" -n 5000 -c 50
 
 # Micro-benchmarks (synthetic 1.14M-track catalog by default; point at real data with:)
@@ -199,10 +205,28 @@ the indexed version takes about 30 ms.
 - **Precomputed search index.** Lowercased names and artist tokens are built
   once at load time. A single substring check against each track's combined
   string rejects almost every track before the word-boundary regex runs.
+- **A compact, columnar track store.** All track strings live in two shared
+  arenas addressed by `uint32` offsets, numeric fields are narrowed to the
+  smallest exact type, and id lookup is a binary search over a sorted index
+  instead of a hash map. The live heap went from 513 MiB to about 210 MiB,
+  and the JSON is streamed in rather than decoded all at once.
+- **Serve first, load in the background.** The port is bound immediately.
+  `/health` is liveness, and `/ready` turns 200 once the catalog is loaded.
+  Until then the API returns `503` with `Retry-After`, which the frontend
+  retries.
 - **Bounded inputs.** `k`, `limit`, `q` length, the number of `track_ids` and
   the request body size are all capped. The HTTP server also sets read and
   write timeouts and a header size limit, so a single request can't force
-  unbounded allocation or hold a connection open indefinitely.
+  unbounded allocation or hold a connection open indefinitely. A per-client
+  token bucket (with a bounded client table) and a cap on concurrent
+  full-catalog scans keep one client from monopolizing the CPU.
+
+## Deployment
+
+The frontend runs on Vercel and the API on Render's free plan. The data is
+never committed or baked into the image: the server downloads it from
+private storage at startup and verifies its SHA-256 first. See
+[docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## Project structure
 
@@ -213,11 +237,18 @@ the indexed version takes about 30 ms.
 │   ├── schema.sql
 │   └── test_clean_and_export.py
 ├── server/              # Go API: in-memory k-NN, search, moods, clusters
-│   ├── main.go
+│   ├── main.go          # handlers and k-NN search
+│   ├── catalog_store.go # compact columnar track storage
+│   ├── server.go        # config, readiness, middleware chain
+│   ├── middleware.go    # CORS, rate limiting, scan limits, headers
+│   ├── datafetch.go     # verified data download at startup
 │   ├── *_test.go        # unit tests + benchmarks
 │   └── cmd/loadtest/    # dependency-free HTTP load generator
 ├── frontend/            # Next.js (App Router) + shadcn/ui
+├── scripts/             # package-data.sh: builds the deploy data archive
+├── docs/                # DEPLOY.md, screenshots
 ├── docker-compose.yml
+├── render.yaml
 └── .github/workflows/ci.yml
 ```
 

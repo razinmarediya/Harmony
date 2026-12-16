@@ -42,7 +42,7 @@ func loadBenchCatalog(b *testing.B) *Catalog {
 			if vp == "" {
 				vp = "data/vectors.bin"
 			}
-			if c.vectors, err = loadVectors(vp, len(c.tracks)); err != nil {
+			if c.vectors, err = loadVectors(vp, c.len()); err != nil {
 				b.Fatalf("loading %s: %v", vp, err)
 			}
 			benchCatalog = c
@@ -60,7 +60,6 @@ func syntheticCatalog(n int) *Catalog {
 	words := []string{"Love", "Night", "Blue", "Fire", "Dream", "City", "Heart", "Rain", "Gold", "River", "Echo", "Wild"}
 	tracks := make([]Track, n)
 	vectors := make([]float32, n*vectorDim)
-	idIndex := make(map[string]int, n)
 	for i := 0; i < n; i++ {
 		id := "t" + strconv.Itoa(i)
 		tracks[i] = Track{
@@ -68,7 +67,6 @@ func syntheticCatalog(n int) *Catalog {
 			TrackName: words[rng.Intn(len(words))] + " " + words[rng.Intn(len(words))] + " " + strconv.Itoa(i),
 			Artists:   "Artist " + strconv.Itoa(rng.Intn(200_000)) + ";Band " + strconv.Itoa(rng.Intn(50_000)),
 		}
-		idIndex[id] = i
 		v := vectors[i*vectorDim : (i+1)*vectorDim]
 		var norm float32
 		for d := range v {
@@ -80,7 +78,7 @@ func syntheticCatalog(n int) *Catalog {
 			v[d] *= inv
 		}
 	}
-	return &Catalog{tracks: tracks, vectors: vectors, idIndex: idIndex, searchIndex: buildSearchIndex(tracks)}
+	return newCatalog(tracks, vectors)
 }
 
 func sqrt32(x float32) float32 {
@@ -99,7 +97,8 @@ func (c *Catalog) naiveSearch(query string, limit int) []SearchResult {
 	q := strings.ToLower(query)
 	artistRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(q) + `\b`)
 	results := make([]SearchResult, 0, limit)
-	for _, t := range c.tracks {
+	for i := 0; i < c.len(); i++ {
+		t := c.track(i)
 		match := strings.Contains(strings.ToLower(t.TrackName), q)
 		if !match {
 			for _, a := range strings.Split(t.Artists, ";") {
@@ -140,7 +139,7 @@ func BenchmarkSearch(b *testing.B) {
 func BenchmarkSimilar(b *testing.B) {
 	c := loadBenchCatalog(b)
 	for i := 0; i < b.N; i++ {
-		c.nearestNeighbors(i%len(c.tracks), 10)
+		c.nearestNeighbors(i%c.len(), 10)
 	}
 }
 
