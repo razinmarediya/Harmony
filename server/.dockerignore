@@ -1,0 +1,4 @@
+data/
+cmd/
+*_test.go
+*.exe

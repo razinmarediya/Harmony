@@ -1,304 +1,239 @@
 # Harmony
 
-A music discovery web app that recommends songs by audio similarity —
-tempo, energy, danceability, mood — instead of listening history or
-popularity. A Python/SQL data pipeline cleans and normalizes 1.14M+
-tracks' audio features, a concurrent Go service serves k-nearest-neighbor
-similarity search over the full catalog, and a Next.js frontend puts a
-search box in front of it.
+[![CI](https://github.com/razinmarediya/Harmony/actions/workflows/ci.yml/badge.svg)](https://github.com/razinmarediya/Harmony/actions/workflows/ci.yml)
+![Go](https://img.shields.io/badge/Go-1.22-00ADD8?logo=go&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![Next.js](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Built to demonstrate: SQL-based data cleaning, feature engineering,
-concurrent systems programming (Go), containerization, CI, and load-tested
-performance numbers — not a wrapper around an LLM API.
+**A music similarity engine that recommends tracks by how they sound, not by
+who else listened to them.**
+
+Harmony takes 1.2M raw Spotify tracks, cleans them with a SQL pipeline, turns
+each one into a 9-dimensional audio-feature vector, and serves exact
+k-nearest-neighbor search over the full 1.14M-track catalog from a concurrent
+Go service. A Next.js frontend puts a search box on top.
+
+![Track page: a seed track and its nearest neighbors across 1.14M tracks](docs/screenshots/track.png)
+
+## Highlights
+
+| | |
+|---|---|
+| **Catalog** | 1,141,362 tracks after SQL cleaning, from 1,204,025 raw rows |
+| **Vectors** | 9 audio features, z-scored, then L2-normalized to unit length |
+| **Search** | Exact k-NN in Go: cosine similarity computed as a dot product, fanned out across goroutines, each with a bounded top-k min-heap |
+| **Throughput** | **699 req/s at 142.6 ms p99** on the full catalog, **7×** the single-core throughput |
+| **Text search** | Worst-case `/search` cut from ~600 ms to **under 40 ms** with precomputed lowercase indexes |
+| **Storage** | Vectors stored as a flat float32 binary file, shrinking the exported data from **482 MB to 297 MB** |
+| **Hardening** | Every request parameter and body is capped, plus server timeouts and graceful shutdown |
+| **Quality** | Go unit tests (race detector), pytest against a real Postgres, lint, typecheck and build in GitHub Actions |
 
 ## Architecture
 
-```
- tracks_features.csv (1.2M songs)
-        |
-        v
- [pipeline/clean_and_export.py]  --SQL-->  Postgres (dedupe, filter)
-        |
-        v  (z-score normalize audio features, kept as one numpy matrix --
-        |   not a column of 1.1M+ individual Python lists)
-        |--> k-means (scikit-learn) over the z-scored vectors
-        |         |
-        |         v
-        |    server/data/clusters.json  (15 cluster summaries)
-        |
-        |--> unit-normalize a copy of the vectors (L2 length 1)
-        v         |
- server/data/features.json           server/data/vectors.bin
- (track_id, name, artists,           (flat binary float32, unit-normalized,
-  genre, cluster_id -- no vector)     numTracks * 9 dims, no header)
-        |                                     |
-        +------------------+------------------+
-                           v
- [server/main.go]  --HTTP-->  GET /similar?track_id=X&k=10   (k capped at 100)
-                    --HTTP-->  GET /search?q=X                (word-boundary artist match)
-                    --HTTP-->  GET /genre-clusters[?track_id=X]
-        |
-        v  (fan out across goroutines; dot product on unit vectors == cosine
-        |   similarity; each worker keeps a bounded top-k min-heap instead
-        |   of sorting its whole chunk)
-   JSON response + X-Search-Time-Ms header
+```mermaid
+flowchart LR
+    CSV[(tracks_features.csv<br/>1.2M rows)] --> PY[pipeline/<br/>clean_and_export.py]
+    PY -- load + SQL dedupe --> PG[(PostgreSQL)]
+    PG --> PY
+    PY -- z-score, k-means,<br/>unit-normalize --> OUT
+    subgraph OUT [server/data]
+        V[vectors.bin<br/>float32, N×9]
+        F[features.json<br/>metadata]
+        C[clusters.json]
+        N[normalization.json]
+    end
+    OUT --> GO[Go API<br/>in-memory k-NN]
+    GO -- JSON --> FE[Next.js frontend]
 ```
 
-**Why vectors are a separate binary file instead of embedded in the JSON:**
-splitting hot numeric data (read on every request, scanned in a tight loop)
-from cold per-track metadata (decoded once at startup) is the same pattern
-vector-search libraries like FAISS use. Binary float32 halves the bytes
-versus JSON floats, needs no parsing, and lets the Go server treat the
-whole catalog as one flat `[]float32` instead of ~1.1M individually
-heap-allocated `[]float64` slices.
+1. **Clean (SQL).** The raw CSV goes into a Postgres staging table. A single
+   `SELECT DISTINCT ON (artists, track_name)` drops zero-vector rows and keeps
+   one canonical version of each track (highest popularity, then most recent
+   year).
+2. **Engineer features (Python).** The 9 audio features (danceability, energy,
+   loudness, speechiness, acousticness, instrumentalness, liveness, valence,
+   tempo) are z-scored so that no single unit, such as dB or BPM, dominates.
+   k-means (scikit-learn, k=15) groups the catalog for `/genre-clusters`.
+3. **Export.** A unit-normalized copy of the vectors is written as one flat
+   little-endian `float32` file with no header. Metadata goes to JSON.
+4. **Serve (Go).** At startup the server loads everything into one contiguous
+   `[]float32`. A query splits the catalog into one chunk per core. Each
+   goroutine scores its chunk with a dot product and keeps only its best *k*
+   in a min-heap. The per-worker heaps are then merged into the final top-k.
 
-**Why the vectors are exported to a flat file instead of the Go server
-querying Postgres per request:** the whole catalog fits comfortably in
-memory, and an in-memory scan parallelized across CPU cores is both
-simpler and faster than round-tripping to the database on every search.
-This is a real, defensible design choice to explain in an interview.
+## API
 
-## Dataset
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/similar?track_id=ID&k=10` | Nearest neighbors of a track (`k` ≤ 100) |
+| `POST` | `/recommend` `{"track_ids": [...], "k": 10}` | Neighbors of the averaged vector of several tracks (≤ 200 ids, 16 KB body) |
+| `GET` | `/mood?name=chill&k=25` | Tracks closest to a hand-tuned mood profile (`chill`, `energetic`, `focus`, `late-night`, `spring`, `summer`, `autumn`, `winter`) |
+| `GET` | `/search?q=TEXT&limit=20` | Case-insensitive title match, word-boundary artist match (`q` ≤ 200 bytes, `limit` ≤ 100) |
+| `GET` | `/track?track_id=ID` | A single track's metadata and audio stats |
+| `GET` | `/genre-clusters[?track_id=ID]` | k-means cluster summaries, or the cluster a given track belongs to |
+| `GET` | `/health` | Liveness probe |
 
-**1,141,362 tracks** after cleaning (1,204,025 raw rows), sourced from
-[rodolfofigueroa/spotify-12m-songs](https://www.kaggle.com/datasets/rodolfofigueroa/spotify-12m-songs)
-on Kaggle — audio features for 1.2M+ songs scraped via the Spotify Web API.
-Replaces an earlier 81K-track/114-genre sample that had a real coverage
-gap: no "rap" genre at all, only 579 "hip-hop" tracks, and major rap
-artists showing up almost exclusively as uncredited features on tracks
-tagged with unrelated genres (e.g. exactly one solo Drake track existed,
-total). At 1.14M tracks, real solo and collab tracks from Drake, Kendrick
-Lamar, Travis Scott, Cardi B, and Nicki Minaj all show up directly.
+```bash
+curl "http://localhost:8080/search?q=bohemian%20rhapsody" | jq '.results[0]'
+curl "http://localhost:8080/similar?track_id=1vKPXMa7aboVE5XlCjIDNV&k=5"
+```
 
-**License: unspecified by the source.** Kaggle's own metadata API reports
-`licenseNameNullable: "Unknown"` for this dataset — the creator never set
-a license tag. Unlike the previous 81K dataset (CC0), this one carries no
-stated permissive license; treat it as personal/portfolio use, not
-redistributable.
+`/similar` responses include `search_ms` and an `X-Search-Time-Ms` header with
+the server-side scan time.
 
-**Tradeoffs from switching datasets** (the pipeline handles all of these,
-see `pipeline/clean_and_export.py`):
-- **No genre column.** `track_genre` defaults to `"Unknown"` for every
-  row. K-means clustering itself is unaffected (it never used genre as an
-  input — that was always the point, see "Genre clusters" below), but
-  `/genre-clusters`' `dominant_genre` field is now a no-op that always
-  reads `"Unknown"`.
-- **No popularity column.** Defaults to `0`. The SQL dedupe step's
-  duplicate tie-break and each cluster's "sample tracks" selection fall
-  back to `year` (most recent) instead.
-- **Artists are a Python-list-repr string** (`"['Cardi B', 'Bad Bunny']"`)
-  instead of this project's existing `";"`-joined convention. A
-  `parse_artists()` step normalizes it on ingest, so the format is
-  consistent going forward.
+## Getting started
 
-**Not included in this repo** (see `.gitignore`): the raw CSV/zip under
-`data/` (330MB CSV, 102MB zip) and the pipeline's generated
-`server/data/features.json` (255MB) / `server/data/vectors.bin` (41MB) —
-all regenerate locally by re-running the pipeline. Download the dataset
-manually from the Kaggle link above and place it under `data/` before
-running the pipeline yourself.
+### Prerequisites
 
-## Quick start (Docker Compose)
+- The dataset: download [Spotify 1.2M+ Songs](https://www.kaggle.com/datasets/rodolfofigueroa/spotify-12m-songs)
+  from Kaggle and extract it to `data/spotify-12m-songs/tracks_features.csv`
+- Docker with Compose, **or** Go 1.22+, Python 3.11+ and PostgreSQL 16
+- Node.js 20+ for the frontend
+
+### With Docker Compose
 
 ```bash
 docker compose up -d postgres
-docker compose run --rm pipeline      # loads CSV -> Postgres -> features.json
-docker compose up -d server
-curl http://localhost:8080/health
-
-# Find a track_id by name/artist instead of digging through the CSV:
-curl "http://localhost:8080/search?q=bohemian" | jq '.results[0].track_id'
-
-curl "http://localhost:8080/similar?track_id=<TRACK_ID>&k=5"
+docker compose run --rm pipeline   # CSV -> Postgres -> server/data/* (a few minutes)
+docker compose up -d server        # http://localhost:8080
 ```
 
-## Frontend
+### Without Docker
 
-A Next.js (App Router) app at `frontend/` provides the actual search
-experience: type a song title/artist, pick a match, see a ranked tracklist
-with the real tempo/energy/mood numbers driving each result.
+```bash
+# 1. Pipeline (needs a running Postgres)
+cd pipeline
+pip install -r requirements.txt
+export DATABASE_URL=postgresql://spotify:spotify@localhost:5432/spotify
+python clean_and_export.py         # defaults read data/ and write server/data/
+
+# 2. API
+cd ../server
+go run .                           # :8080. Override paths with FEATURES_PATH, VECTORS_PATH, ...
+```
+
+### Frontend
 
 ```bash
 cd frontend
 npm install
-cp .env.example .env.local   # NEXT_PUBLIC_API_BASE_URL, defaults to localhost:8080
-npm run dev                  # http://localhost:3000 -- requires the Go server running (above)
+cp .env.example .env.local         # NEXT_PUBLIC_API_BASE_URL=http://localhost:8080
+npm run dev                        # http://localhost:3000
 ```
 
-Built with shadcn/ui as the component/accessibility layer, restyled with a
-custom warm/editorial theme (see `frontend/app/globals.css`) rather than
-the default look — no purple gradients, no Inter/Geist, no plain
-cards-on-white.
+## Configuration
 
-## Genre clusters (unsupervised ML)
+| Variable | Default | Used by |
+|---|---|---|
+| `PORT` | `8080` | server |
+| `FEATURES_PATH` | `data/features.json` | server |
+| `VECTORS_PATH` | `data/vectors.bin` | server |
+| `CLUSTERS_PATH` | `data/clusters.json` | server (optional: `/genre-clusters` returns 503 without it) |
+| `NORMALIZATION_PATH` | `data/normalization.json` | server (optional: `/mood` returns 503 without it) |
+| `GOMAXPROCS` | number of cores | server: number of search workers |
+| `DATABASE_URL` | none | pipeline |
+| `NEXT_PUBLIC_API_BASE_URL` | `http://localhost:8080` | frontend |
 
-Everything else in this project is hand-rolled math (z-score normalization,
-cosine similarity) — `GET /genre-clusters` is the one place a real ML
-library does the work: the pipeline runs scikit-learn's `KMeans` over the
-same normalized 9-dim vectors used for similarity search, grouping the
-whole catalog into 15 clusters with no genre labels involved. Each
-cluster's `dominant_genre` is computed *after* clustering, purely as a
-sanity check that the unsupervised grouping is musically coherent — it's
-not an input to the clustering itself.
+## Testing
 
 ```bash
-curl http://localhost:8080/genre-clusters | jq '.clusters[0]'
-
-# which cluster does a specific track fall into?
-curl "http://localhost:8080/genre-clusters?track_id=<TRACK_ID>"
+cd server   && go test -race ./...
+cd pipeline && DATABASE_URL=... pytest -v   # integration tests against a real Postgres
+cd frontend && npm run lint && npx tsc --noEmit
 ```
 
-**With the current (1.2M-song) dataset, `dominant_genre` is always
-`"Unknown"`** — that dataset has no genre column at all (see "Dataset"
-above), so there's nothing for the post-clustering sanity check to report.
-The clustering itself is entirely unaffected: it only ever ran on the
-9-dim audio-feature vectors, never on genre, so `dominant_genre` was
-always a diagnostic label applied *after* the fact, not an input. It's
-just that with this dataset there's no label available to apply.
+CI runs all of the above on every push and pull request to `main`, plus a
+`gofmt` check, a production `next build`, and builds of both Docker images.
 
-Silhouette score on this run: **0.163** (5,000-point sample, 1.14M
-tracks) — real, messy audio data doesn't cluster as cleanly as a textbook
-example, comparable to the 0.158 the smaller 81K dataset produced.
-`/genre-clusters` returns `503` until the pipeline has been run with the
-current code (it needs `cluster_id` in `features.json` and a generated
-`clusters.json` — both are gitignored, generated files).
+## Performance
 
-## Running without Docker (faster iteration)
+Measured on a 12-core machine against the full 1,141,362-track catalog. The
+load generator lives in the repo (`server/cmd/loadtest`).
+
+| Run | Requests | Concurrency | Req/s | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|---:|---:|
+| Default (`GOMAXPROCS=12`) | 5,000 | 50 | **699.43** | 68.9 ms | 108.5 ms | **142.6 ms** |
+| Single core (`GOMAXPROCS=1`) | 1,000 | 50 | 99.09 | 322.1 ms | 1,157.8 ms | 1,686.6 ms |
+
+Parallelizing the scan gives **~7×** the throughput. Later re-runs on the same
+machine landed between 725 and 890 req/s with p99 under 145 ms.
+
+To reproduce:
 
 ```bash
-# 1. Postgres (or point DATABASE_URL at any local Postgres)
-docker run -d --name pg -e POSTGRES_USER=spotify -e POSTGRES_PASSWORD=spotify \
-  -e POSTGRES_DB=spotify -p 5432:5432 postgres:16-alpine
+cd server
+go run . &                                                    # or GOMAXPROCS=1 go run . &
+go run ./cmd/loadtest -url "http://localhost:8080/similar?track_id=<ID>&k=10" -n 5000 -c 50
 
-# 2. Pipeline (writes features.json metadata + a separate vectors.bin)
-cd pipeline
-pip install -r requirements.txt
-export DATABASE_URL=postgresql://spotify:spotify@localhost:5432/spotify
-python clean_and_export.py --csv ../data/spotify-12m-songs/tracks_features.csv \
-  --out ../server/data/features.json \
-  --vectors-out ../server/data/vectors.bin \
-  --clusters-out ../server/data/clusters.json
-
-# 3. Server (FEATURES_PATH/VECTORS_PATH/CLUSTERS_PATH env vars override the defaults below)
-cd ../server
-go run main.go
+# Micro-benchmarks (synthetic 1.14M-track catalog by default; point at real data with:)
+HARMONY_FEATURES=data/features.json HARMONY_VECTORS=data/vectors.bin \
+  go test -run '^$' -bench . -benchtime 20x
 ```
 
-## Load testing (the number that goes on your resume)
+`BenchmarkSearch` compares the original `/search` with the indexed one on a
+query that forces a full scan. The original lowercased and split every track's
+strings on every request. On the real catalog that takes about 600–700 ms, and
+the indexed version takes about 30 ms.
 
-Once the server is running:
+## Design decisions
 
-```bash
-# using hey: https://github.com/rakyll/hey
-hey -n 5000 -c 50 "http://localhost:8080/similar?track_id=<TRACK_ID>&k=10"
+- **Exact search, in memory, instead of a database or an ANN index.** 1.14M × 9
+  float32s is about 41 MB, which fits easily in RAM. A brute-force scan spread
+  across cores answers a query in a few milliseconds with perfect recall, so an
+  approximate index or a database round-trip per request would add complexity
+  without a real payoff at this size.
+- **Unit-normalize once, then use a dot product.** Once every vector has length
+  1, cosine similarity reduces to a dot product. The hot loop has no square
+  roots, no norms and no zero-vector checks.
+- **A bounded top-k min-heap instead of sorting.** Each worker keeps only its
+  best *k* candidates, which is O(m log k) rather than O(m log m) for roughly
+  95K tracks per goroutine. Candidates that can't beat the heap's minimum are
+  rejected before any other per-track work.
+- **Separate binary vectors from JSON metadata.** The hot numeric data is a
+  single flat array that needs no parsing and costs one allocation. The cold
+  metadata is decoded once at startup. The exported data shrank from 482 MB
+  (JSON with embedded vectors) to 297 MB.
+- **Precomputed search index.** Lowercased names and artist tokens are built
+  once at load time. A single substring check against each track's combined
+  string rejects almost every track before the word-boundary regex runs.
+- **Bounded inputs.** `k`, `limit`, `q` length, the number of `track_ids` and
+  the request body size are all capped. The HTTP server also sets read and
+  write timeouts and a header size limit, so a single request can't force
+  unbounded allocation or hold a connection open indefinitely.
+
+## Project structure
+
+```
+.
+├── pipeline/            # Python + SQL: CSV -> Postgres -> cleaned, normalized exports
+│   ├── clean_and_export.py
+│   ├── schema.sql
+│   └── test_clean_and_export.py
+├── server/              # Go API: in-memory k-NN, search, moods, clusters
+│   ├── main.go
+│   ├── *_test.go        # unit tests + benchmarks
+│   └── cmd/loadtest/    # dependency-free HTTP load generator
+├── frontend/            # Next.js (App Router) + shadcn/ui
+├── docker-compose.yml
+└── .github/workflows/ci.yml
 ```
 
-Record the requests/sec and p99 latency from the output — that's your
-headline metric. Try it again with `GOMAXPROCS=1 go run main.go` vs. the
-default to get a number showing the concurrency actually matters — that
-comparison is worth more in an interview than the raw number alone.
+## License
 
-**Real numbers from this machine** (12 logical CPUs, full 1,141,362-track
-catalog — the 1.2M-song dataset, not the original 81K one):
+The code is released under the [MIT License](LICENSE). The dataset is not
+covered by it (see below).
 
-| Run | Requests | Concurrency | Requests/sec | p50 | p95 | p99 |
-|---|---|---|---|---|---|---|
-| Default (`GOMAXPROCS=12`) | 5,000 | 50 | 699.43 | 68.9ms | 108.5ms | 142.6ms |
-| `GOMAXPROCS=1` | 1,000 | 50 | 99.09 | 322.1ms | 1,157.8ms | 1,686.6ms |
+## Dataset and license notes
 
-(`GOMAXPROCS=1` uses fewer requests than the default run — each one scans
-1.14M tracks single-threaded, so 5,000 of them would take several minutes.)
+Audio features come from
+[rodolfofigueroa/spotify-12m-songs](https://www.kaggle.com/datasets/rodolfofigueroa/spotify-12m-songs)
+(Kaggle), collected through the Spotify Web API. The dataset has no license
+specified, so it is not redistributed here. Download it yourself to run the
+pipeline. It also has no genre or popularity columns, so `dominant_genre` in
+`/genre-clusters` reads `"Unknown"`, and deduplication falls back to release
+year as the tie-breaker.
 
-**~7.06x more throughput** from parallelizing the k-NN scan across cores —
-consistent with the 4.75x measured on the old 81K-track/full-sort code, and
-if anything a *better* multiplier now that each worker's chunk is large
-enough to amortize goroutine overhead. Server memory: **~909MB RSS** in
-both runs (unaffected by `GOMAXPROCS`, which controls scheduling, not
-allocation).
-
-**No same-scale before/after exists for this round of changes.** The
-dataset swap, the binary-vector/dot-product/min-heap rewrite, and the
-`/search` fixes below were all done as uncommitted working-tree edits, one
-on top of the previous, with no commit or stash taken at the "new dataset,
-old algorithm" boundary — so that specific intermediate state was never
-captured anywhere and isn't recoverable via `git log`/`git stash`. The
-numbers above are the *only* real measurement at 1.14M-track scale: the
-result of the dataset swap and the performance rewrite together, not
-isolated from each other. For reference, the previous measurement (old
-81K-track dataset, old full-sort/`cosineSimilarity` code) was 293.68
-req/sec at 1.30s p99 default, 61.82 req/sec at 2.70s p99 single-threaded —
-the current numbers above are higher throughput *and* lower latency at
-~14x the catalog size, which is a real result, just not an isolated
-before/after for this specific change set. (Numbers are machine-specific;
-re-run the commands above on your own hardware before quoting them
-elsewhere.)
-
-### Design choices from this round
-
-- **Binary float32 vectors, split from JSON metadata**
-  (`server/data/vectors.bin` + `server/data/features.json`): explained
-  under "Architecture" above. Cuts the exported data's total size
-  (481.6MB combined at this scale, as a single JSON with embedded
-  vectors) to 296.8MB across the two files, and removes ~1.14M individual
-  slice allocations at server startup in favor of one flat array.
-- **Unit-normalize once, then dot product instead of cosine similarity**:
-  the pipeline L2-normalizes a *copy* of the z-scored vectors right before
-  export (clustering keeps using the original z-scored-only vectors, so
-  its behavior/silhouette score is unaffected). Once every vector has unit
-  length, cosine similarity between two of them is mathematically just
-  their dot product — the Go server's `dotProduct` function has no
-  norms, no `sqrt`, and no zero-vector guard (a zero vector's dot product
-  is naturally 0).
-- **Bounded top-k min-heap instead of a full sort**: `nearestNeighbors`
-  used to do two full `sort.Slice` calls per request (each worker's whole
-  chunk, then the merged results) even though only the top `k` (default
-  10) survive. Replaced both with a `container/heap`-backed bounded
-  min-heap — O(m log k) instead of O(m log m) per worker, which matters
-  when m is ~100K tracks per goroutine.
-- **`/similar`'s `k` is capped at 100**: `nearestNeighbors` allocates
-  `make(scoredHeap, 0, k)` per worker goroutine, so an unbounded
-  user-supplied `k` was a real memory-exhaustion vector, not just a
-  correctness nitpick.
-- **`/search` matches per artist, at a word boundary, against a
-  precomputed lowercase index**: it used to do one case-insensitive
-  substring check against the whole `Artists` string, so a query for
-  "Drake" also matched "Nick Drake" (a real false positive — word-boundary
-  matching narrows this to genuine whole-word matches, though it can't
-  fully distinguish an artist literally named "Drake" from one whose name
-  merely *contains* that whole word). At 1.14M tracks, a query with few
-  early matches couldn't exit the scan loop early and was recomputing
-  `ToLower`/`strings.Split` on every track for every request — measured
-  at ~600ms for a rare query. Precomputing each track's lowercase name and
-  artist tokens once at load time, plus a cheap substring pre-filter
-  before the (comparatively expensive) regex confirms a word-boundary
-  match, brought that under 40ms.
-
-## Weekend build order
-
-- [x] Data pipeline: CSV -> Postgres -> SQL cleaning -> normalized export
-- [x] Go server: catalog load + concurrent k-NN `/similar` endpoint
-- [x] Docker Compose: Postgres + pipeline + server
-- [x] CI: GitHub Actions (Go build/vet, Python compile check)
-- [x] `GET /search` endpoint for track lookup by name/artist
-- [x] Next.js frontend: search -> pick a track -> ranked similarity results
-- [x] Run the load test, capture req/sec + p99 numbers into this README
-- [x] Basic tests: `dotProduct`/`nearestNeighbors` unit tests, pytest
-      coverage for the SQL cleaning/normalization logic (real Postgres in CI)
-- [x] Optional: add a `/genre-clusters` endpoint (k-means over the same
-      vectors) for an extra "unsupervised ML" talking point
-- [ ] Optional: swap the flat-file catalog for pgvector if you want a
-      "vector database" line on the resume instead of hand-rolled search
-- [x] Scale to a 1.2M-song dataset (real rap/hip-hop coverage, not just a
-      handful of tracks) and re-benchmark at that size
-- [x] Push to GitHub, write the final numbers into the resume bullet below
-
-## Resume bullet
-
-> Built a music similarity engine (Python, SQL, Go) processing 1.14M
-> Spotify tracks: engineered and normalized 9-dimensional audio-feature
-> vectors via a Postgres/SQL cleaning pipeline, then implemented a
-> concurrent k-NN similarity search in Go over unit-normalized vectors
-> (cosine similarity as a dot product) with a bounded top-k heap, handling
-> **699.43 req/sec at 142.6ms p99** (7.06x the single-core throughput) on
-> the full catalog, containerized with Docker and validated via GitHub
-> Actions CI against a real Postgres service.
+<p align="center"><img src="docs/screenshots/moods.png" alt="Moods page" width="720"></p>

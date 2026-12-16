@@ -6,8 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   go:
+    name: Go server
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -17,11 +22,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22'
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go vet ./...
       - run: go build ./...
-      - run: go test ./... -v
+      - name: Test (race detector)
+        run: go test -race -count=1 ./...
 
   python:
+    name: Python pipeline
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -47,6 +56,33 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m py_compile clean_and_export.py
+          cache: pip
+          cache-dependency-path: pipeline/requirements*.txt
       - run: pip install -r requirements-dev.txt
       - run: pytest test_clean_and_export.py -v
+
+  frontend:
+    name: Next.js frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npx tsc --noEmit
+      - run: npm run build
+
+  docker:
+    name: Docker images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t harmony-server ./server
+      - run: docker build -t harmony-pipeline ./pipeline

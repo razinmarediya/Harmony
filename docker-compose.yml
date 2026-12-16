@@ -15,29 +15,38 @@ services:
       timeout: 5s
       retries: 5
 
-  # One-shot job: loads the CSV, cleans it with SQL, exports features.json
-  # for the server. Run with: docker compose run --rm pipeline
+  # One-shot job: loads the raw CSV into Postgres, cleans it with SQL, and
+  # writes every artifact the server needs into ./server/data.
+  # Run with: docker compose run --rm pipeline
   pipeline:
     build: ./pipeline
+    profiles: ["pipeline"]
     environment:
       DATABASE_URL: postgresql://spotify:spotify@postgres:5432/spotify
-    command: ["python", "clean_and_export.py", "--csv", "/data/spotify-tracks.csv", "--out", "/server_data/features.json", "--clusters-out", "/server_data/clusters.json"]
+    command:
+      - python
+      - clean_and_export.py
+      - --csv=/data/spotify-12m-songs/tracks_features.csv
+      - --out=/server_data/features.json
+      - --vectors-out=/server_data/vectors.bin
+      - --normalization-out=/server_data/normalization.json
+      - --clusters-out=/server_data/clusters.json
     volumes:
-      - ./data:/data
+      - ./data:/data:ro
       - ./server/data:/server_data
     depends_on:
       postgres:
         condition: service_healthy
 
+  # The API serves entirely from memory and never talks to Postgres at
+  # runtime; it only needs the pipeline's exports mounted at /app/data.
   server:
     build: ./server
     ports:
       - "8080:8080"
     volumes:
-      - ./server/data:/app/data
-    depends_on:
-      postgres:
-        condition: service_healthy
+      - ./server/data:/app/data:ro
+    restart: unless-stopped
 
 volumes:
   pgdata:

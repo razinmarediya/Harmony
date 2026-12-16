@@ -8,19 +8,23 @@ package main
 
 import (
 	"container/heap"
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"net/http"
 	"os"
+	"os/signal"
 	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -118,6 +122,11 @@ type Catalog struct {
 // trackSearchIndex holds the lowercase-normalized strings /search matches
 // against, computed once at load time instead of on every request.
 type trackSearchIndex struct {
+	// lowerAll is the lowercase track name and artists joined into one
+	// string. A query that isn't a substring of it can't match the name or
+	// any artist, so one strings.Contains rejects almost every track
+	// before the per-field checks below ever run.
+	lowerAll     string
 	lowerName    string
 	lowerArtists []string // Artists already split on ';' and lowercased
 }
@@ -132,6 +141,7 @@ func buildSearchIndex(tracks []Track) []trackSearchIndex {
 			lowerParts[j] = strings.ToLower(p)
 		}
 		idx[i].lowerArtists = lowerParts
+		idx[i].lowerAll = idx[i].lowerName + "\x00" + strings.Join(lowerParts, "\x00")
 	}
 	return idx
 }
@@ -269,10 +279,10 @@ type scored struct {
 // score, so it backs a bounded top-k window (see pushBounded).
 type scoredHeap []scored
 
-func (h scoredHeap) Len() int            { return len(h) }
-func (h scoredHeap) Less(i, j int) bool  { return h[i].score < h[j].score }
-func (h scoredHeap) Swap(i, j int)       { h[i], h[j] = h[j], h[i] }
-func (h *scoredHeap) Push(x any)         { *h = append(*h, x.(scored)) }
+func (h scoredHeap) Len() int           { return len(h) }
+func (h scoredHeap) Less(i, j int) bool { return h[i].score < h[j].score }
+func (h scoredHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *scoredHeap) Push(x any)        { *h = append(*h, x.(scored)) }
 func (h *scoredHeap) Pop() any {
 	old := *h
 	n := len(old)
@@ -300,14 +310,15 @@ func (c *Catalog) nearestNeighbors(targetIdx, k int) []Match {
 }
 
 // topKByVector runs the similarity search in parallel across
-// runtime.NumCPU() goroutines, each scanning a contiguous slice of the
+// runtime.GOMAXPROCS(0) goroutines (one per usable core, so GOMAXPROCS=1
+// is a true single-core baseline), each scanning a contiguous slice of the
 // catalog into its own bounded top-k heap, then merges the per-worker
 // results into a single ranked top-k. target need not be an existing
 // track's own vector -- /recommend passes an averaged, re-normalized
 // vector, and /mood passes a converted raw feature profile. exclude may
 // be nil (no exclusions, as /mood has none).
 func (c *Catalog) topKByVector(target []float32, k int, exclude map[int]bool) []Match {
-	numWorkers := runtime.NumCPU()
+	numWorkers := runtime.GOMAXPROCS(0)
 	n := len(c.tracks)
 	chunkSize := (n + numWorkers - 1) / numWorkers
 
@@ -329,10 +340,19 @@ func (c *Catalog) topKByVector(target []float32, k int, exclude map[int]bool) []
 			defer wg.Done()
 			h := make(scoredHeap, 0, k)
 			for i := start; i < end; i++ {
+				s := dotProduct(target, c.vectorAt(i))
+				// Cheap reject first: once the heap is full, almost every
+				// candidate scores below its minimum. Only candidates that
+				// would actually enter the top-k pay for the exclude-map
+				// lookup -- a hash lookup on all ~1.1M tracks per request
+				// roughly halved throughput.
+				if len(h) == k && s <= h[0].score {
+					continue
+				}
 				if exclude[i] {
 					continue
 				}
-				pushBounded(&h, scored{i, dotProduct(target, c.vectorAt(i))}, k)
+				pushBounded(&h, scored{i, s}, k)
 			}
 			sort.Slice(h, func(a, b int) bool { return h[a].score > h[b].score })
 			resultsCh <- h
@@ -419,7 +439,10 @@ func (c *Catalog) search(query string, limit int) []SearchResult {
 	artistRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(q) + `\b`) // q is already lowercased, matched against lowercase tokens
 	results := make([]SearchResult, 0, limit)
 	for i, t := range c.tracks {
-		idx := c.searchIndex[i]
+		idx := &c.searchIndex[i]
+		if !strings.Contains(idx.lowerAll, q) {
+			continue
+		}
 		nameMatch := strings.Contains(idx.lowerName, q)
 		artistMatch := false
 		if !nameMatch {
@@ -503,6 +526,12 @@ type RecommendRequest struct {
 
 const maxRecommendTrackIDs = 200
 
+// maxRecommendBodyBytes bounds the POST /recommend body. Without it, the
+// JSON decoder would happily buffer an arbitrarily large request into
+// memory before maxRecommendTrackIDs ever gets a chance to truncate it.
+// 200 Spotify ids (22 chars each) plus JSON overhead fit well under 16KB.
+const maxRecommendBodyBytes = 16 << 10
+
 // recommendHandler averages the given tracks' unit vectors, re-normalizes
 // the average to unit length, and runs the same top-k search /similar
 // uses against that synthetic target -- "more of what this playlist
@@ -513,8 +542,14 @@ func (c *Catalog) recommendHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRecommendBodyBytes)
 	var req RecommendRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
@@ -556,12 +591,22 @@ func (c *Catalog) recommendHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-const maxSearchLimit = 100
+const (
+	maxSearchLimit = 100
+	// maxQueryLen bounds the /search query. Every query is compiled into a
+	// regexp and scanned against ~1.1M tracks, so an unbounded q is both a
+	// CPU and an allocation amplifier.
+	maxQueryLen = 200
+)
 
 func (c *Catalog) searchHandler(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
 		http.Error(w, "missing q query param", http.StatusBadRequest)
+		return
+	}
+	if len(q) > maxQueryLen {
+		http.Error(w, fmt.Sprintf("q must be at most %d bytes", maxQueryLen), http.StatusBadRequest)
 		return
 	}
 
@@ -778,7 +823,7 @@ func main() {
 		log.Fatalf("failed to load vectors: %v", err)
 	}
 	catalog.vectors = vectors
-	log.Printf("loaded %d tracks, %d CPU workers available", len(catalog.tracks), runtime.NumCPU())
+	log.Printf("loaded %d tracks, %d search workers (GOMAXPROCS)", len(catalog.tracks), runtime.GOMAXPROCS(0))
 
 	clustersPath := os.Getenv("CLUSTERS_PATH")
 	if clustersPath == "" {
@@ -802,14 +847,47 @@ func main() {
 		log.Printf("loaded normalization stats for %d features", len(norm.Features))
 	}
 
-	http.HandleFunc("/similar", withCORS(catalog.similarHandler))
-	http.HandleFunc("/search", withCORS(catalog.searchHandler))
-	http.HandleFunc("/track", withCORS(catalog.trackHandler))
-	http.HandleFunc("/genre-clusters", withCORS(catalog.genreClustersHandler))
-	http.HandleFunc("/recommend", withCORS(catalog.recommendHandler))
-	http.HandleFunc("/mood", withCORS(catalog.moodHandler))
-	http.HandleFunc("/health", withCORS(healthHandler))
+	srv := &http.Server{
+		Addr:    ":" + port,
+		Handler: catalog.routes(),
+		// Timeouts and a header cap so slow or oversized clients can't pin
+		// goroutines and memory indefinitely.
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
 
-	log.Printf("listening on :%s", port)
-	log.Fatal(http.ListenAndServe(":"+port, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		log.Printf("listening on :%s", port)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Printf("shutting down...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("graceful shutdown failed: %v", err)
+	}
+}
+
+// routes wires every endpoint onto its own mux (rather than the global
+// http.DefaultServeMux) so tests and main share the exact same routing.
+func (c *Catalog) routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/similar", withCORS(c.similarHandler))
+	mux.HandleFunc("/search", withCORS(c.searchHandler))
+	mux.HandleFunc("/track", withCORS(c.trackHandler))
+	mux.HandleFunc("/genre-clusters", withCORS(c.genreClustersHandler))
+	mux.HandleFunc("/recommend", withCORS(c.recommendHandler))
+	mux.HandleFunc("/mood", withCORS(c.moodHandler))
+	mux.HandleFunc("/health", withCORS(healthHandler))
+	return mux
 }

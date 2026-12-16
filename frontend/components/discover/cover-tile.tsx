@@ -27,7 +27,7 @@ function hashString(input: string): number {
   return h >>> 0;
 }
 
-function pickTile(trackId: string): { shape: Shape; bg: string; fg: string } {
+function pickTile(trackId: string, allowAccent: boolean): { shape: Shape; bg: string; fg: string } {
   const h = hashString(trackId);
   const shape = SHAPES[h % SHAPES.length];
 
@@ -40,7 +40,11 @@ function pickTile(trackId: string): { shape: Shape; bg: string; fg: string } {
   // The accent shows up rarely (~1 in 6 tiles), as either the fill or the
   // mark, never both -- "used sparingly" means most tiles stay neutral,
   // not that the accent is just another equally-likely color in rotation.
-  if ((h >>> 24) % 6 === 0) {
+  // Contexts with no ranking at all (My Library) disable this entirely --
+  // the accent means "#1 ranked result" elsewhere, and a track's tile
+  // color is deterministic from its id, not from anything rank-related,
+  // so on an unranked page it must never appear even by chance.
+  if (allowAccent && (h >>> 24) % 6 === 0) {
     if ((h >>> 28) % 2 === 0) fg = ACCENT;
     else bg = ACCENT;
   }
@@ -56,10 +60,14 @@ interface CoverTileProps {
    *  around the tile itself. Not related to the "ring" shape variant,
    *  which is just one of the deterministic internal patterns. */
   accented?: boolean;
+  /** False on pages with no ranking (My Library) -- suppresses the tile's
+   *  own occasional deterministic accent color, since the accent has no
+   *  meaning there at all. Default true (Discover/Moods/Recommended). */
+  allowAccent?: boolean;
 }
 
-export function CoverTile({ trackId, size = 40, className, accented }: CoverTileProps) {
-  const { shape, bg, fg } = pickTile(trackId);
+export function CoverTile({ trackId, size = 40, className, accented, allowAccent = true }: CoverTileProps) {
+  const { shape, bg, fg } = pickTile(trackId, allowAccent);
 
   return (
     <svg

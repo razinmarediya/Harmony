@@ -1,19 +1,20 @@
 """
-Data pipeline for the Spotify similarity engine.
+Data pipeline for the Harmony similarity engine.
 
 Flow:
-  1. Load the raw Kaggle/GitHub CSV into Postgres (staging table).
-  2. Clean it with SQL: dedupe, drop bad rows, keep the most popular
-     version of near-duplicate tracks.
-  3. Pull the cleaned table into pandas, engineer + normalize the audio
-     feature vectors (optionally reduce dimensionality with PCA).
-  4. Export unit-normalized vectors as a flat binary float32 file and
-     track metadata as JSON -- both loaded directly by the Go server at
-     startup (no ML runtime needed in Go).
+  1. Load the raw CSV (1.2M rows) into a Postgres staging table.
+  2. Clean it with SQL: drop zero-vector rows and dedupe on
+     (artists, track_name), keeping one canonical version of each track.
+  3. Pull the cleaned table into pandas and z-score normalize the 9 audio
+     features into one numpy matrix.
+  4. Cluster the z-scored vectors with k-means (scikit-learn).
+  5. Export unit-normalized vectors as a flat little-endian float32 file,
+     plus track metadata, normalization stats, and cluster summaries as
+     JSON -- everything the Go server loads at startup.
 
 Usage:
     export DATABASE_URL=postgresql://spotify:spotify@localhost:5432/spotify
-    python clean_and_export.py --csv ../data/spotify-tracks.csv --out ../server/data/features.json
+    python clean_and_export.py --csv ../data/spotify-12m-songs/tracks_features.csv
 """
 
 import argparse
@@ -241,7 +242,7 @@ def summarize_clusters(df: pd.DataFrame, k: int) -> dict:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--csv", default="../data/spotify-tracks.csv")
+    parser.add_argument("--csv", default="../data/spotify-12m-songs/tracks_features.csv")
     parser.add_argument("--out", default="../server/data/features.json")
     parser.add_argument("--vectors-out", default="../server/data/vectors.bin")
     parser.add_argument("--normalization-out", default="../server/data/normalization.json")

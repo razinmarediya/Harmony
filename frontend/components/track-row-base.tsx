@@ -19,6 +19,9 @@ interface TrackRowBaseProps {
   valence: number;
   index: string;
   indexAccent?: boolean;
+  /** False on pages with no ranking (My Library) -- also suppresses the
+   *  cover tile's own occasional deterministic accent color. Default true. */
+  allowTileAccent?: boolean;
   trailing: ReactNode;
 }
 
@@ -32,6 +35,7 @@ export function TrackRowBase({
   valence,
   index,
   indexAccent,
+  allowTileAccent = true,
   trailing,
 }: TrackRowBaseProps) {
   return (
@@ -50,7 +54,7 @@ export function TrackRowBase({
         {index}
       </span>
 
-      <CoverTile trackId={trackId} size={36} accented={indexAccent} />
+      <CoverTile trackId={trackId} size={36} accented={indexAccent} allowAccent={allowTileAccent} />
 
       <div className="min-w-0 flex-1">
         <Link

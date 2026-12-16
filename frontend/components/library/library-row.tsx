@@ -21,6 +21,7 @@ export function LibraryRow({ rank, track, onRemove }: LibraryRowProps) {
       danceability={track.danceability}
       valence={track.valence}
       index={String(rank).padStart(2, "0")}
+      allowTileAccent={false}
       trailing={
         <Button variant="ghost" size="sm" onClick={() => onRemove(track.track_id)} className="shrink-0">
           Remove

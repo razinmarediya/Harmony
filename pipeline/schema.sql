@@ -27,11 +27,10 @@ CREATE TABLE IF NOT EXISTS tracks (
 CREATE INDEX IF NOT EXISTS idx_tracks_genre ON tracks (track_genre);
 CREATE INDEX IF NOT EXISTS idx_tracks_artists ON tracks (artists);
 
--- Cleaning queries the pipeline runs against this table before exporting
--- feature vectors:
---   1. Drop exact duplicate (artists, track_name) pairs, keeping the most
---      popular version of each.
---   2. Drop tracks with a zero-vector of audio features (bad ingest rows).
---   3. Collapse near-duplicate remaster/live versions using track_genre +
---      track_name + artists as a fuzzy key (handled in Python; SQL narrows
---      the candidate set first).
+-- The pipeline builds the cleaned table with CREATE TABLE ... AS SELECT
+-- DISTINCT ON (artists, track_name) from the raw staging table (see
+-- clean_with_sql in clean_and_export.py), which:
+--   1. Drops rows whose audio features are all zero (bad ingest rows).
+--   2. Keeps one row per (artists, track_name), preferring the highest
+--      popularity, then the most recent release year.
+-- This file documents the resulting columns for anyone querying it directly.
