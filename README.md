@@ -16,6 +16,12 @@ each one into a 9-dimensional audio-feature vector, and serves exact
 k-nearest-neighbor search over the full 1.14M-track catalog from a concurrent
 Go service. A Next.js frontend puts a search box on top.
 
+**Live:** [harmony-two-alpha.vercel.app](https://harmony-two-alpha.vercel.app) ·
+API: [harmony-recommender.onrender.com](https://harmony-recommender.onrender.com)
+(try [`/search?q=queen`](https://harmony-recommender.onrender.com/search?q=queen&limit=5)).
+The API runs on Render's free plan, so the first request after 15 idle minutes
+takes a minute or two while it wakes up and loads the catalog.
+
 ![Track page: a seed track and its nearest neighbors across 1.14M tracks](docs/screenshots/track.png)
 
 ## Highlights
