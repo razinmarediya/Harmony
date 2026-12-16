@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,6 +42,35 @@ func TestServer_WarmingUpReturns503UntilCatalogLoads(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Errorf("after load, GET %s: expected 200, got %d", path, rec.Code)
 		}
+	}
+}
+
+func TestServer_RootDescribesService(t *testing.T) {
+	h := newServer(config{MaxScans: 8}).handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /: expected 200 even while warming up, got %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("GET /: expected application/json, got %q", ct)
+	}
+	var body struct {
+		Service   string   `json:"service"`
+		Endpoints []string `json:"endpoints"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("GET /: invalid JSON: %v", err)
+	}
+	if body.Service == "" || len(body.Endpoints) == 0 {
+		t.Fatalf("GET /: expected service name and endpoints, got %+v", body)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+	if rec.Code == http.StatusOK {
+		t.Errorf("POST /: expected the info page to be GET-only, got 200")
 	}
 }
 

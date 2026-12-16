@@ -118,6 +118,7 @@ func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/ready", s.readyHandler)
+	mux.HandleFunc("GET /{$}", rootHandler)
 	mux.Handle("/", api)
 	return securityHeaders(newCORSPolicy(s.cfg.AllowedOrigins).wrap(mux))
 }
@@ -138,6 +139,31 @@ func (s *server) readyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Write([]byte("ready"))
+}
+
+// rootInfo is served at "/" so a visitor opening the bare API URL sees what
+// the service is instead of a 404. Static, so it bypasses rate limiting.
+var rootInfo = []byte(`{
+  "service": "harmony",
+  "description": "Music similarity API over 1.14M tracks",
+  "frontend": "https://harmony-two-alpha.vercel.app",
+  "source": "https://github.com/razinmarediya/Harmony",
+  "endpoints": [
+    "GET /search?q={text}&limit={n}",
+    "GET /track?track_id={track_id}",
+    "GET /similar?track_id={track_id}&k={n}",
+    "POST /recommend",
+    "GET /mood?name={mood}&k={n}",
+    "GET /genre-clusters",
+    "GET /health",
+    "GET /ready"
+  ]
+}
+`)
+
+func rootHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(rootInfo)
 }
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
